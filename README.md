@@ -4,7 +4,7 @@
 сповіщення в **Telegram**. Налаштування — через веб-інтерфейс `http://homelightbot.local`.
 
 HomeLightBot — окремий продукт, натхненний проєктом [Light Watcher](https://github.com/Stanislav-developer/Light_Watcher) v1.6
-(автори: [Stanislav Turii](https://github.com/Stanislav-developer) і [Noctyon](https://github.com/Noctyon)). Ліцензія MIT.
+(автори: [Stanislav Turii](https://github.com/Stanislav-developer) і [Noctyon](https://github.com/Noctyon)). Ліцензія — [MIT](LICENSE).
 
 ## Зміст
 
@@ -286,6 +286,7 @@ USB-блок або кабель).
 ```
 HomeLightBot/
 ├── README.md
+├── LICENSE                     ліцензія MIT
 ├── cloudflare_algoritm.md       бот Cloudflare: налаштування Worker'а і код
 ├── .gitignore
 └── arduino/

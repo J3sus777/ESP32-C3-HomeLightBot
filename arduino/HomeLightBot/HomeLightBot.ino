@@ -12,7 +12,10 @@
  *   Автори оригіналу: Stanislav Turii (https://github.com/Stanislav-developer)
  *                     Noctyon (https://github.com/Noctyon)
  *
- * MIT License
+ * MIT License (повний текст — файл LICENSE)
+ *
+ * Copyright (c) 2026 Stanislav (Light Watcher)
+ * Copyright (c) 2026 J3sus777 (HomeLightBot)
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
