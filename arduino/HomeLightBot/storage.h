@@ -1,0 +1,73 @@
+// Збереження в NVS (namespace "lw")
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <ctime>
+
+#include "esp_err.h"
+
+#include "config.h"
+
+struct TelegramSettings {
+    char token[cfg::kTokenMaxLen + 1];
+    char chat_id[cfg::kChatIdMaxLen + 1];
+    char group_id[cfg::kChatIdMaxLen + 1];
+};
+
+struct OutageStats {
+    uint32_t outage_cnt;   // кількість відключень
+    int64_t off_ts;        // Unix-час останнього відключення (0 — невідомо)
+    uint8_t outage_flag;   // відключення зафіксовано, відновлення ще ні
+    uint32_t last_out_s;   // тривалість останнього відключення, с
+};
+
+constexpr size_t kPwHashLen = 32;
+constexpr size_t kPwSaltLen = 16;
+
+esp_err_t storage_init();
+
+esp_err_t storage_load_telegram(TelegramSettings *out);
+esp_err_t storage_save_telegram(const TelegramSettings &in);
+esp_err_t storage_clear_telegram();
+
+esp_err_t storage_load_stats(OutageStats *out);
+esp_err_t storage_save_stats(const OutageStats &in);
+
+// Повертає ESP_ERR_NVS_NOT_FOUND, якщо пароль ще не задано
+esp_err_t storage_load_password(uint8_t hash[kPwHashLen], uint8_t salt[kPwSaltLen]);
+esp_err_t storage_save_password(const uint8_t hash[kPwHashLen], const uint8_t salt[kPwSaltLen]);
+esp_err_t storage_clear_password();
+
+// Графік відключень: черга ("6.1") і збережений графік (blob модуля schedule)
+esp_err_t storage_load_sched_group(char *buf, size_t size);
+esp_err_t storage_save_sched_group(const char *group);
+esp_err_t storage_load_sched_cache(void *buf, size_t size);   // помилка, якщо розмір не збігається
+esp_err_t storage_save_sched_cache(const void *buf, size_t size);
+esp_err_t storage_clear_sched_cache();
+esp_err_t storage_load_sched_daily(int64_t *day);   // північ дня, за який уже надіслано щоденний графік
+esp_err_t storage_save_sched_daily(int64_t day);
+
+// Wi-Fi: домашня мережа і пароль точки доступу для налаштування
+esp_err_t storage_load_wifi(char *ssid, size_t ssid_size, char *pass, size_t pass_size);
+esp_err_t storage_save_wifi(const char *ssid, const char *pass);
+esp_err_t storage_clear_wifi();
+esp_err_t storage_load_ap_pass(char *buf, size_t size);
+esp_err_t storage_save_ap_pass(const char *pass);
+esp_err_t storage_clear_ap_pass();
+
+// Останній відомий стан літнього часу (0/1) — щоб помітити перехід і після перезапуску
+esp_err_t storage_load_dst(uint8_t *dst);
+esp_err_t storage_save_dst(uint8_t dst);
+
+// Unix-час останньої успішної синхронізації з NTP (зберігається не частіше cfg::kNtpPersistSec)
+esp_err_t storage_load_ntp_ok(int64_t *ts);
+esp_err_t storage_save_ntp_ok(int64_t ts);
+
+// Останнє успішне завантаження графіка (Unix-час, 0 — невідомо)
+esp_err_t storage_load_sched_ok(int64_t *ts);
+esp_err_t storage_save_sched_ok(int64_t ts);
+
+// Бот Cloudflare: адреса Worker'а і ключ пінгу (порожня адреса — пінг вимкнено)
+esp_err_t storage_load_ping(char *url, size_t url_size, char *key, size_t key_size);
+esp_err_t storage_save_ping(const char *url, const char *key);

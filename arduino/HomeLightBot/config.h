@@ -1,0 +1,146 @@
+// HomeLightBot (Arduino) — усі константи проєкту
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "driver/gpio.h"
+
+namespace cfg {
+
+// ---------------- Версія ----------------
+constexpr const char *kFwVersion = "2.0.0";
+
+// ---------------- Піни ----------------
+constexpr int kPowerSensePin = 3;             // АЦП1, дільник 10k/20k від USB-блока (як у v1.6)
+constexpr gpio_num_t kBootButtonPin = GPIO_NUM_9;
+constexpr gpio_num_t kLedPin = GPIO_NUM_8;    // синій світлодіод SuperMini, активний низький рівень
+constexpr bool kLedActiveLow = true;
+
+// ---------------- Детекція живлення ----------------
+constexpr int kPowerThresholdRaw = 3000;      // поріг з v1.6: сире значення >= 3000 — світло є
+constexpr uint32_t kPowerSampleMs = 200;      // період зчитування АЦП
+constexpr uint8_t kDebounceSamples = 3;       // однакових зчитувань поспіль для зміни стану
+constexpr int kMinValidYear = 2024;           // рік, з якого час вважається синхронізованим
+
+// ---------------- Кнопка BOOT ----------------
+constexpr uint32_t kApHoldMs = 1000;              // 1–4 с — увімкнути точку доступу для налаштування
+constexpr uint32_t kResetSettingsHoldMs = 5000;   // 5–9 с — скидання Telegram і паролів
+constexpr uint32_t kResetWifiHoldMs = 10000;      // 10 с і довше — забути мережу Wi-Fi
+
+// ---------------- Telegram ----------------
+constexpr const char *kTgHost = "https://api.telegram.org";
+constexpr uint32_t kTgPollMs = 5000;              // опитування команд
+constexpr uint32_t kTgPollLowHeapMs = 30000;      // опитування команд при нестачі пам'яті
+constexpr uint32_t kTgRetryMs = 30000;            // повтор невдалого надсилання
+constexpr int kTgHttpTimeoutMs = 5000;
+constexpr size_t kTgRxBufSize = 4096;             // буфер відповіді getUpdates
+constexpr size_t kTgTxBufSize = 2560;             // буфер тіла JSON sendMessage (текст + екранування)
+constexpr size_t kTgMsgSize = 2048;               // текст повідомлення (кирилиця — 2 байти на літеру)
+constexpr int kTgUpdatesLimit = 5;
+constexpr size_t kTgQueueLen = 10;
+constexpr uint32_t kTgTaskStack = 7168;
+constexpr uint32_t kTgWaitSntpMs = 15000;         // чекати SNTP перед «час уточнюється»
+
+// ---------------- Пам'ять ----------------
+constexpr size_t kLowHeapBytes = 25 * 1024;       // поріг «мало пам'яті»
+constexpr uint32_t kHeapLogPeriodMs = 60000;
+
+// ---------------- Задачі ----------------
+constexpr uint32_t kPowerTaskStack = 4096;
+constexpr int kPowerTaskPrio = 6;
+constexpr int kTgTaskPrio = 3;
+
+// ---------------- Веб-інтерфейс ----------------
+constexpr const char *kMdnsHost = "homelightbot";
+constexpr uint16_t kHttpPort = 80;
+constexpr uint16_t kHttpMaxSockets = 3;
+constexpr uint32_t kHttpStack = 6144;
+constexpr size_t kHttpMaxBody = 512;
+constexpr size_t kHttpChunk = 1024;
+constexpr size_t kPwMinLen = 8;
+constexpr size_t kPwMaxLen = 64;
+constexpr int kMaxLoginFails = 5;
+constexpr uint32_t kLoginLockSec = 60;
+constexpr uint32_t kSessionTtlSec = 24 * 3600;
+constexpr size_t kMaxSessions = 3;
+constexpr const char *kSessionCookie = "lw_sid";
+
+// ---------------- Графік відключень ДТЕК ----------------
+// Графік — з дзеркала https://github.com/Baskerville42/outage-data-ua (сайт ДТЕК закритий антиботом).
+// kyiv-region — ДТЕК Київські регіональні електромережі.
+constexpr const char *kSchedHost = "raw.githubusercontent.com";   // для діагностики DNS
+constexpr const char *kSchedUrl =
+    "https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/kyiv-region.json";
+constexpr const char *kSchedDefaultGroup = "6.1";      // якщо черга ще не задана у веб-інтерфейсі
+constexpr uint32_t kSchedRefreshMs = 30 * 60 * 1000;   // оновлення графіка
+constexpr uint32_t kSchedRetryMs = 5 * 60 * 1000;      // повтор після помилки
+constexpr int kSchedHttpTimeoutMs = 15000;
+constexpr size_t kSchedMaxBytes = 512 * 1024;          // захист від нескінченної відповіді
+constexpr size_t kSchedMinFreeBlock = 24 * 1024;       // мінімум суцільної пам'яті для TLS
+constexpr int64_t kSchedToleranceSec = 15 * 60;        // допуск: вимикають не секунда в секунду
+constexpr int64_t kSchedRemindSec = 30 * 60;           // попередження до відключення
+constexpr int kSchedDailyHour = 8;                     // щоденний графік на сьогодні о 08:00
+constexpr int kSchedDailyLastHour = 12;                // пропущений о 08:00 — надіслати до 12:00
+// Сповіщення, якщо графік не завантажується стільки часу (і повтор з тим самим інтервалом)
+constexpr int64_t kSchedAlertSec = 7LL * 24 * 3600;
+constexpr uint32_t kSchedTaskStack = 6144;             // TLS-рукостискання потребує стеку
+constexpr int kSchedTaskPrio = 2;
+
+// ---------------- Wi-Fi ----------------
+// SuperMini має погану антену: на повній потужності роутер часто не приймає кадри.
+// 8,5 дБм — відоме виправлення; false — повна потужність.
+constexpr bool kWifiLimitTxPower = true;
+constexpr size_t kSsidMaxLen = 32;
+constexpr size_t kWifiPassMaxLen = 64;
+constexpr size_t kWifiPassMinLen = 8;
+constexpr uint32_t kWifiRetryMs = 15000;               // повтор підключення до роутера
+constexpr uint32_t kWifiRetryApMs = 30000;             // те саме, поки працює точка доступу
+constexpr uint32_t kWifiFallbackMs = 3 * 60 * 1000;    // після запуску не підключилися — точка доступу
+constexpr int kScanMaxNetworks = 15;
+constexpr size_t kScanJsonSize = 2048;
+
+// ---------------- Точка доступу для налаштування ----------------
+// Назва: HomeLightBot-XXXX (останні цифри MAC). Захищена паролем WPA2, вимикається сама.
+constexpr const char *kApSsidPrefix = "HomeLightBot";
+// Пароль точки доступу за замовчуванням (8–63 символи). Змінений у веб-інтерфейсі має пріоритет;
+// settings_reset повертає цей. Порожньо — випадковий (буде в Serial Monitor).
+constexpr const char *kApPassword = "light123!";
+constexpr size_t kApGeneratedLen = 10;
+constexpr uint32_t kApTimeoutMs = 10 * 60 * 1000;      // вимкнути через 10 хв, якщо ніхто не під'єднаний
+constexpr uint32_t kApMaxMs = 30 * 60 * 1000;          // і в будь-якому разі через 30 хв
+constexpr int kApMaxClients = 2;
+
+// ---------------- Час ----------------
+constexpr const char *kTimezone = "EET-2EEST,M3.5.0/3,M10.5.0/4";
+constexpr const char *kNtpServers[] = {"pool.ntp.org", "time.google.com", "time.cloudflare.com"};
+constexpr size_t kNtpServerCount = sizeof(kNtpServers) / sizeof(kNtpServers[0]);
+// Сповіщення, якщо час не вдається отримати з NTP стільки часу (і далі з тим самим інтервалом)
+constexpr int64_t kNtpAlertSec = 7LL * 24 * 3600;
+constexpr int64_t kNtpPersistSec = 24 * 3600;          // як часто писати в NVS час синхронізації
+
+// ---------------- Контроль пам'яті ----------------
+// «Проблеми з пам'яттю»: kHeapWarnChecks перевірок поспіль вільно < kHeapWarnPct % або
+// суцільний блок < kHeapWarnBlock (TLS потребує ~16 КБ).
+constexpr unsigned kHeapWarnPct = 15;
+constexpr size_t kHeapWarnBlock = 16 * 1024;
+constexpr int kHeapWarnChecks = 3;
+constexpr int64_t kHeapAlertRepeatSec = 24 * 3600;     // не частіше раз на добу
+
+// ---------------- NVS ----------------
+constexpr const char *kNvsNamespace = "lw";
+// Бот Cloudflare (cloudflare_algoritm.md). Безкоштовний KV — 1000 записів на добу: пінг не частіше раз на 2 хв.
+constexpr uint32_t kPingIntervalSec = 5 * 60;   // пінг
+constexpr uint32_t kPingRetrySec = 60;          // повтор після помилки (у KV пише лише успішний пінг)
+constexpr int kPingHttpTimeoutMs = 10000;
+constexpr size_t kPingUrlMaxLen = 120;
+constexpr size_t kPingKeyMaxLen = 64;
+constexpr size_t kPingKeyMinLen = 8;
+// Пінг Cloudflare не проходить стільки часу — сповіщення в Telegram; повтор раз на добу
+constexpr int64_t kPingAlertSec = 15 * 60;
+constexpr int64_t kPingAlertRepeatSec = 24 * 3600;
+
+constexpr size_t kTokenMaxLen = 64;
+constexpr size_t kChatIdMaxLen = 24;
+
+} // namespace cfg

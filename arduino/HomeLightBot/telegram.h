@@ -1,0 +1,60 @@
+// Сповіщення та команди Telegram (esp_http_client + cJSON)
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+enum class TgEventType : uint8_t {
+    PowerOff,      // 🔴 СВІТЛО ВИМКНУЛИ
+    PowerOn,       // 🟢 СВІТЛО З'ЯВИЛОСЯ + тривалість
+    BatteryDead,   // 🟢 СВІТЛО З'ЯВИЛОСЯ + акумулятор розрядився
+    Startup,       // ⚡ HomeLightBot активовано
+    Reminder,      // ⏰ за графіком світло відключать через N хв
+    SchedDaily,    // 📅 графік на сьогодні (щодня о 08:00)
+    SchedUpdate,   // 🔄 графік оновлено / 🆕 опубліковано графік на завтра
+    DstChange,     // ☀️/❄️ автоматичний перехід на літній/зимовий час
+    NtpLost,       // ⚠️ тиждень немає синхронізації часу з NTP
+    LowMemory,     // ⚠️ проблеми з пам'яттю: зайнято X з Y
+    SchedLost,     // ⚠️ тиждень не вдається завантажити графік ДТЕК для заданої черги
+    CfLost,        // ⚠️ Telegram працює, а пінг бота Cloudflare — ні
+    CfRestored,    // ✅ пінг бота Cloudflare відновився (після CfLost)
+};
+
+struct TgEvent {
+    TgEventType type;
+    bool startup_power_on;  // для Startup: стан мережі під час запуску
+    bool deferred;          // мережі не було / надсилання не вдалося — додати примітку v1.6
+    uint8_t sent_mask;      // біт 0 — chat_id, біт 1 — group_id (щоб не дублювати при повторі)
+    int64_t ts;             // Unix-час події (0 — невідомо)
+    int64_t mono_us;        // esp_timer події
+    int64_t off_ts;         // для PowerOn/BatteryDead: Unix-час відключення (0 — невідомо)
+    int64_t off_mono_us;    // esp_timer відключення, -1 — не в цьому завантаженні
+    int64_t lost_boot_mono_us;  // PowerOn: початок відключення втрачено, відомий лише запуск (-1 — ні)
+    int64_t lost_boot_ts;       // PowerOn: Unix-час того запуску (0 — невідомо)
+    int64_t sched_start;    // Reminder: початок відключення; SchedDaily/SchedUpdate: північ дня події
+    int64_t sched_end;      // для Reminder: кінець (0 — невідомо)
+    bool sched_possible;    // для Reminder: можливе (не гарантоване) відключення
+    uint8_t sched_flags;    // для SchedUpdate: SchedChange* (див. schedule.h)
+    char sched_group[8];    // для Reminder: черга
+    bool dst_summer;        // для DstChange: true — перехід на літній час, false — на зимовий
+    // NtpLost / SchedLost / CfLost / CfRestored: ntp_last_ts — останній успіх (0 — невідомо),
+    // ntp_elapsed_s — скільки без нього. LowMemory: розміри в байтах.
+    int64_t ntp_last_ts;
+    int64_t ntp_elapsed_s;
+    uint32_t mem_used;
+    uint32_t mem_total;
+    uint32_t mem_block;
+    uint32_t mem_min;
+};
+
+enum class TgTestResult : int { None = 0, Pending = 1, Ok = 2, Fail = 3 };
+
+void telegram_init();                 // черга (до power_monitor_start)
+void telegram_start();                // задача
+bool telegram_post(const TgEvent &ev);
+void telegram_request_test();
+TgTestResult telegram_test_result();
+// Перевірка зв'язку без повідомлень у чат (токен, власник, група)
+void telegram_request_check();
+TgTestResult telegram_check_result(char *text, size_t size);
+void telegram_notify_settings_changed();

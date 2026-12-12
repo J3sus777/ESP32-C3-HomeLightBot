@@ -1,0 +1,83 @@
+// Графік відключень ДТЕК (дзеркало outage-data-ua) для черги користувача
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "esp_err.h"
+
+constexpr size_t kSchedGroupLen = 8;   // "6.1" + запас
+
+enum class SchedKind : uint8_t {
+    NoGroup,     // черга не задана — рядок у сповіщення не додаємо
+    Unknown,     // немає графіка на цей день або невідомий час
+    Planned,     // за графіком світла нема
+    Possible,    // за графіком можливе відключення
+    Unplanned,   // за графіком світло мало бути
+};
+
+struct SchedVerdict {
+    SchedKind kind;
+    int64_t until_ts;   // коли за графіком мало з'явитися світло (0 — невідомо)
+    char group[kSchedGroupLen];
+};
+
+enum class SchedState : uint8_t { NoGroup, Loading, Ok, Error };
+
+struct SchedInfo {
+    SchedState state;
+    char group[kSchedGroupLen];
+    int64_t fetched_ts;     // коли графік востаннє завантажено (0 — ще ні)
+    char src_update[20];    // коли ДТЕК оновив графік (за даними дзеркала)
+    char error[64];         // остання помилка завантаження
+};
+
+// Прапорці SchedUpdate
+constexpr uint8_t kSchedChangeToday = 1;          // змінився графік на сьогодні
+constexpr uint8_t kSchedChangeTomorrow = 2;       // змінився графік на завтра
+constexpr uint8_t kSchedNewTomorrow = 4;          // опубліковано графік на завтра
+
+void schedule_init();    // черга і збережений графік з NVS — до старту мережі
+void schedule_start();   // задача завантаження графіка (також перевірки раз на 10 с і пінг Cloudflare)
+void schedule_wake();    // розбудити задачу зараз (без примусового оновлення графіка)
+
+bool schedule_group_valid(const char *group);   // "1.1" … "6.2"
+// Зміна черги: старий графік видаляється, новий завантажується одразу.
+esp_err_t schedule_set_group(const char *group);
+void schedule_get_info(SchedInfo *out);
+// Перевірка зв'язку з дзеркалом: завантажити графік зараз.
+// Результат: 0 — не просили, 1 — триває, 2 — успіх, 3 — помилка; text — пояснення.
+void schedule_request_check();
+int schedule_check_result(char *text, size_t size);
+
+// Службові сповіщення (автоматично або командами *_test у Serial Monitor)
+void schedule_post_dst_event(bool summer);
+void schedule_post_ntp_event(int64_t elapsed_s, int64_t last_ts);
+void schedule_post_mem_event();
+void schedule_post_sched_lost_event(int64_t elapsed_s, int64_t last_ok_ts);
+
+// Чи було відключення о ts за графіком (допуск cfg::kSchedToleranceSec)
+SchedVerdict schedule_classify(int64_t ts);
+
+enum class RestoreKind : uint8_t {
+    None,      // черга не задана або відключення було не за графіком і світло дали поза графіком
+    Unknown,   // графіка на цей час немає
+    OnTime,    // світло з'явилося за графіком (у межах допуску)
+    Late,      // пізніше за графік на diff_s
+    Early,     // раніше за графік на diff_s
+};
+
+struct RestoreVerdict {
+    RestoreKind kind;
+    int64_t sched_end;   // коли за графіком мало з'явитися світло
+    int64_t diff_s;      // запізнення або випередження, с
+    char group[kSchedGroupLen];
+};
+
+// Чи з'явилося світло о on_ts за графіком; off_ts — початок відключення (0 — невідомо)
+RestoreVerdict schedule_classify_restore(int64_t off_ts, int64_t on_ts);
+
+// Відключення дня (0 — сьогодні, 1 — завтра): "04:00–08:30, …". false — графіка немає.
+bool schedule_day_text(int day_offset, char *buf, size_t size);
+// Наступне відключення після ts (поточне пропускається); end = 0 — кінець невідомий.
+bool schedule_next_off(int64_t ts, int64_t *start, int64_t *end, bool *possible = nullptr);

@@ -1,0 +1,33 @@
+# Збірка і прошивки
+build/
+**/build/
+*.bin
+*.elf
+*.map
+*.o
+*.a
+
+# Журнали і тимчасові файли
+*.log
+*.tmp
+*.bak
+*~
+*.swp
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Редактори і ОС
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Локальні секрети (токени, ключі) — ніколи не комітити
+secrets.h
+*.env
+.env
