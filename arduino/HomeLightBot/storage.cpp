@@ -31,6 +31,7 @@ static constexpr const char *kKeyNtpOk = "ntp_ok";
 static constexpr const char *kKeySchedOk = "sched_ok";
 static constexpr const char *kKeyPingUrl = "ping_url";
 static constexpr const char *kKeyPingKey = "ping_key";
+static constexpr const char *kKeyPingInt = "ping_int";
 
 static SemaphoreHandle_t s_mtx;
 
@@ -351,6 +352,26 @@ esp_err_t storage_save_ping(const char *url, const char *key)
     if (err == ESP_OK) {
         err = nvs_set_str(s.h(), kKeyPingKey, key);
     }
+    return err == ESP_OK ? nvs_commit(s.h()) : err;
+}
+
+esp_err_t storage_load_ping_interval(uint32_t *ms)
+{
+    *ms = 0;
+    NvsSession s(NVS_READONLY);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    return nvs_get_u32(s.h(), kKeyPingInt, ms);
+}
+
+esp_err_t storage_save_ping_interval(uint32_t ms)
+{
+    NvsSession s(NVS_READWRITE);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    esp_err_t err = nvs_set_u32(s.h(), kKeyPingInt, ms);
     return err == ESP_OK ? nvs_commit(s.h()) : err;
 }
 

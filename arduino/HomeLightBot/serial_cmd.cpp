@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "esp_heap_caps.h"
@@ -98,6 +99,8 @@ static void cmd_help()
     out("  ping                     - пінг бота Cloudflare зараз і його стан");
     out("  ping_set <адреса> <ключ> - задати бота Cloudflare: ping_set https://назва.піддомен.workers.dev КЛЮЧ");
     out("  ping_off                 - вимкнути пінг бота Cloudflare");
+    out("  ping_interval <сек.>     - періодичність пінгу: %u...%u сек. (зараз - команда ping)",
+        (unsigned)(cfg::kPingIntervalMinMs / 1000), (unsigned)(cfg::kPingIntervalMaxMs / 1000));
     out("  settings_reset           - скинути Telegram, бота Cloudflare, пароль веб-інтерфейсу;");
     out("                             пароль точки доступу -> стандартний");
 }
@@ -327,9 +330,21 @@ static void execute(char *line)
         } else {
             char pt[256];
             ping_status_text(pt, sizeof(pt));
-            out("Бот Cloudflare: %s (ключ ...%s), зараз: %s", pi.url, pi.key_hint, pt);
+            out("Бот Cloudflare: %s (ключ ...%s), пінг кожні %u сек., зараз: %s", pi.url, pi.key_hint,
+                (unsigned)(pi.interval_ms / 1000), pt);
             ping_request_now();
             out("Пінг запущено - результат за кілька секунд у журналі (рядок ping:) і в команді status");
+        }
+    } else if (!strcmp(line, "ping_interval")) {
+        char *end = nullptr;
+        unsigned long v = strtoul(args, &end, 10);   // секунди
+        if (!*args || *end || v > cfg::kPingIntervalMaxMs / 1000 || !ping_interval_valid(static_cast<uint32_t>(v * 1000))) {
+            out("Потрібно число від %u до %u сек.: ping_interval 300", (unsigned)(cfg::kPingIntervalMinMs / 1000),
+                (unsigned)(cfg::kPingIntervalMaxMs / 1000));
+        } else if (ping_set_interval(static_cast<uint32_t>(v * 1000)) != ESP_OK) {
+            out("Не вдалося зберегти");
+        } else {
+            out("Періодичність пінгу: кожні %lu сек. (%lu хв %lu сек.)", v, v / 60, v % 60);
         }
     } else if (!strcmp(line, "ping_off")) {
         ping_set("", "");

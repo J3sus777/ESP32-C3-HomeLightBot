@@ -511,9 +511,11 @@ static esp_err_t h_ping_get(httpd_req_t *req)
     ping_get_info(&pi);
     char url_esc[cfg::kPingUrlMaxLen * 2 + 1];
     net_json_escape(url_esc, sizeof(url_esc), pi.url);
-    char json[cfg::kPingUrlMaxLen * 2 + 96];
-    snprintf(json, sizeof(json), "{\"url\":\"%s\",\"key_hint\":\"%s\",\"interval_min\":%u}", url_esc, pi.key_hint,
-             (unsigned)(cfg::kPingIntervalSec / 60));
+    char json[cfg::kPingUrlMaxLen * 2 + 160];
+    snprintf(json, sizeof(json),
+             "{\"url\":\"%s\",\"key_hint\":\"%s\",\"interval_s\":%u,\"interval_min_s\":%u,\"interval_max_s\":%u}",
+             url_esc, pi.key_hint, (unsigned)(pi.interval_ms / 1000), (unsigned)(cfg::kPingIntervalMinMs / 1000),
+             (unsigned)(cfg::kPingIntervalMaxMs / 1000));
     return send_json(req, "200 OK", json);
 }
 
@@ -530,6 +532,20 @@ static esp_err_t h_ping_post(httpd_req_t *req)
     char key[cfg::kPingKeyMaxLen * 3 + 1];
     form_get(body, "url", url, sizeof(url));
     form_get(body, "key", key, sizeof(key));
+    char ival[16];
+    form_get(body, "interval", ival, sizeof(ival));
+    uint32_t interval = 0;
+    if (ival[0]) {
+        char *end = nullptr;
+        unsigned long v = strtoul(ival, &end, 10);   // секунди
+        if (*end || v > cfg::kPingIntervalMaxMs / 1000 || !ping_interval_valid(static_cast<uint32_t>(v * 1000))) {
+            char e[96];
+            snprintf(e, sizeof(e), "Періодичність — від %u до %u сек.", (unsigned)(cfg::kPingIntervalMinMs / 1000),
+                     (unsigned)(cfg::kPingIntervalMaxMs / 1000));
+            return json_err(req, "400 Bad Request", e);
+        }
+        interval = static_cast<uint32_t>(v * 1000);
+    }
     if (url[0]) {
         if (!ping_url_valid(url)) {
             return json_err(req, "400 Bad Request",
@@ -544,6 +560,9 @@ static esp_err_t h_ping_post(httpd_req_t *req)
     if (key[0] && !ping_key_valid(key)) {
         memset(key, 0, sizeof(key));
         return json_err(req, "400 Bad Request", "Ключ — лише латинські літери й цифри, від 8 до 64 символів");
+    }
+    if (interval && ping_set_interval(interval) != ESP_OK) {
+        return json_err(req, "500 Internal Server Error", "Не вдалося зберегти періодичність");
     }
     esp_err_t err = ping_set(url, key);
     memset(key, 0, sizeof(key));

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <ctime>
 
 #include "cJSON.h"
@@ -654,11 +655,14 @@ static bool send_event(TgEvent &ev)
 // Команди
 // ---------------------------------------------------------------------------
 // Віддаленого перезапуску (/restart) немає: перезавантаження — лише у веб-інтерфейсі
-enum class Cmd : uint8_t { None, Question, Help, Info, Status, PowerInfo, Clear, Unknown };
+enum class Cmd : uint8_t { None, Question, Help, Info, Status, PowerInfo, Clear, Denied, Unknown };
+
+static char s_bot_name[40];   // username бота (getMe) — щоб у групі не відповідати на /cmd@ІншийБот
 
 struct Incoming {
     Cmd cmd;
     bool from_owner;
+    bool in_group;
     char chat_id[cfg::kChatIdMaxLen + 1];
     char name[40];
 };
@@ -685,27 +689,35 @@ static void html_escape(const char *in, char *out, size_t size)
     out[n] = '\0';
 }
 
-static Cmd parse_cmd(const char *text, bool from_owner)
+// in_group — повідомлення з групи; sender_owner — його надіслав власник
+static Cmd parse_cmd(const char *text, bool in_group, bool sender_owner)
 {
-    if (strcmp(text, "Світло є чи нема?") == 0) {
+    if (strcmp(text, "Світло?") == 0 || strcmp(text, "світло?") == 0) {
         return Cmd::Question;
     }
-    if (!from_owner) {
-        return Cmd::None;   // у групі бот відповідає лише на запитання про світло
+    if (text[0] != '/') {
+        return in_group ? Cmd::None : Cmd::Unknown;
     }
-    // "/status@MyBot" -> "/status"
+    // "/status@MyBot" -> "/status"; у групі команду іншому боту ігноруємо
     char cmd[24];
     size_t i = 0;
     for (; text[i] && text[i] != '@' && text[i] != ' ' && i + 1 < sizeof(cmd); i++) {
         cmd[i] = text[i];
     }
     cmd[i] = '\0';
+    if (in_group && text[i] == '@' && s_bot_name[0]) {
+        const char *to = text + i + 1;
+        size_t n = strlen(s_bot_name);
+        if (strncasecmp(to, s_bot_name, n) != 0 || (to[n] && to[n] != ' ')) {
+            return Cmd::None;
+        }
+    }
     if (!strcmp(cmd, "/help") || !strcmp(cmd, "/start")) return Cmd::Help;
     if (!strcmp(cmd, "/info")) return Cmd::Info;
     if (!strcmp(cmd, "/status")) return Cmd::Status;
     if (!strcmp(cmd, "/powerinfo")) return Cmd::PowerInfo;
-    if (!strcmp(cmd, "/clear_data")) return Cmd::Clear;
-    return Cmd::Unknown;
+    if (!strcmp(cmd, "/clear_data")) return in_group && !sender_owner ? Cmd::Denied : Cmd::Clear;
+    return in_group ? Cmd::None : Cmd::Unknown;   // у групі чужі команди не коментуємо
 }
 
 static int64_t max_update_id_by_scan()
@@ -760,15 +772,18 @@ static int parse_updates(Incoming *out, int max_out)
             ESP_LOGW(TAG, "Повідомлення з невідомого чату %lld проігноровано", chat_id);
             continue;
         }
-        Cmd cmd = parse_cmd(text->valuestring, from_owner);
+        const cJSON *from = cJSON_GetObjectItemCaseSensitive(msg, "from");
+        const cJSON *fid = cJSON_GetObjectItemCaseSensitive(from, "id");
+        bool sender_owner = cJSON_IsNumber(fid) && static_cast<long long>(fid->valuedouble) == owner;
+        Cmd cmd = parse_cmd(text->valuestring, from_group, sender_owner);
         if (cmd == Cmd::None) {
             continue;
         }
         Incoming &in = out[count++];
         in.cmd = cmd;
         in.from_owner = from_owner;
+        in.in_group = from_group;
         snprintf(in.chat_id, sizeof(in.chat_id), "%lld", chat_id);
-        const cJSON *from = cJSON_GetObjectItemCaseSensitive(msg, "from");
         const cJSON *fname = cJSON_GetObjectItemCaseSensitive(from, "first_name");
         html_escape(cJSON_IsString(fname) ? fname->valuestring : "", in.name, sizeof(in.name));
         ESP_LOGI(TAG, "Команда %d з чату %s", static_cast<int>(cmd), in.chat_id);
@@ -891,8 +906,9 @@ static void handle_incoming(const Incoming &in)
                  "/info - Про бота\n"
                  "/status - Стан системи\n"
                  "/powerinfo - Електромережа, статистика і графік відключень\n"
-                 "/clear_data - Очистити статистику",
-                 in.name);
+                 "/clear_data - Очистити статистику%s\n\n"
+                 "💡 Напишіть «Світло?» — бот відповість, чи є світло зараз",
+                 in.name, in.in_group ? " (лише власник)" : "");
         break;
     case Cmd::Info:
         snprintf(s_msg, sizeof(s_msg),
@@ -902,7 +918,8 @@ static void handle_incoming(const Incoming &in)
                  " • Повідомляє про зникнення та появу світла\n"
                  " • Рахує час без електрики і зберігає статистику\n"
                  " • Працює від акумулятора\n"
-                 " • Веб-інтерфейс з налаштуваннями і перевіркою зв'язку\n\n"
+                 " • Веб-інтерфейс з налаштуваннями і перевіркою зв'язку\n"
+                 " • Відповідає на «Світло?» і команди — в особистому чаті та в групі\n\n"
                  "🗓 Графік відключень ДТЕК:\n"
                  " • Відключення <b>за графіком</b> чи <b>не за графіком</b>\n"
                  " • Світло з'явилося за графіком, раніше чи із запізненням\n"
@@ -930,6 +947,9 @@ static void handle_incoming(const Incoming &in)
         power_monitor_request_clear();
         snprintf(s_msg, sizeof(s_msg), "🧹 Статистику очищено");
         break;
+    case Cmd::Denied:
+        snprintf(s_msg, sizeof(s_msg), "🔒 Очистити статистику може лише власник");
+        break;
     case Cmd::Unknown:
         snprintf(s_msg, sizeof(s_msg), "❓ Невідома команда. Список команд: /help");
         break;
@@ -939,8 +959,13 @@ static void handle_incoming(const Incoming &in)
     send_text(in.chat_id, s_msg);
 }
 
+static void json_str_field(const char *key, char *out, size_t size);
+
 static void skip_old_updates()
 {
+    if (!s_bot_name[0] && http_call("getMe", nullptr) == 200) {
+        json_str_field("username", s_bot_name, sizeof(s_bot_name));
+    }
     int status = http_call("getUpdates?offset=-1&limit=1&timeout=0", nullptr);
     if (status != 200) {
         ESP_LOGW(TAG, "getUpdates (пропуск старих) -> HTTP %d", status);
@@ -1105,6 +1130,7 @@ static void telegram_task(void *)
         if (s_settings_changed.exchange(false)) {
             state_get_telegram(&s_tg);
             s_offset_synced = false;
+            s_bot_name[0] = '\0';   // токен міг змінитися — username перечитаємо
             idle_logged = false;
             close_client();
         }

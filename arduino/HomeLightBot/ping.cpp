@@ -31,6 +31,7 @@ char s_key[cfg::kPingKeyMaxLen + 1];   // під s_mtx
 PingInfo s_info;                       // під s_mtx (крім url/key_hint — заповнюються в ping_get_info)
 std::atomic<bool> s_now{false};
 int64_t s_next_mono_us = 0;            // лише задача sched
+std::atomic<uint32_t> s_interval_ms{cfg::kPingIntervalDefaultMs};
 int64_t s_fail_since_us = -1;          // під s_mtx: початок поточної серії невдач (-1 — пінг проходить)
 int64_t s_alert_us = -1;               // під s_mtx: коли надіслали CfLost (-1 — не надсилали)
 
@@ -149,8 +150,13 @@ void ping_init()
     storage_load_ping(s_url, sizeof(s_url), s_key, sizeof(s_key));
     s_info.last_ok_mono_us = -1;
     s_info.last_try_mono_us = -1;
+    uint32_t ms = 0;
+    storage_load_ping_interval(&ms);
+    if (ping_interval_valid(ms)) {
+        s_interval_ms = ms;
+    }
     if (s_url[0]) {
-        ESP_LOGI(TAG, "Бот Cloudflare: %s, пінг раз на %u хв", s_url, (unsigned)(cfg::kPingIntervalSec / 60));
+        ESP_LOGI(TAG, "Бот Cloudflare: %s, пінг кожні %u сек.", s_url, (unsigned)(s_interval_ms.load() / 1000));
     }
 }
 
@@ -223,9 +229,29 @@ void ping_get_info(PingInfo *out)
     Lock l;
     *out = s_info;
     out->enabled = s_url[0] != '\0';
+    out->interval_ms = s_interval_ms.load();
     copy_str(out->url, sizeof(out->url), s_url);
     size_t kl = strlen(s_key);
     copy_str(out->key_hint, sizeof(out->key_hint), kl >= 4 ? s_key + kl - 4 : "");
+}
+
+bool ping_interval_valid(uint32_t ms)
+{
+    return ms >= cfg::kPingIntervalMinMs && ms <= cfg::kPingIntervalMaxMs;
+}
+
+esp_err_t ping_set_interval(uint32_t ms)
+{
+    if (!ping_interval_valid(ms)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (ms == s_interval_ms.load()) {
+        return ESP_OK;
+    }
+    s_interval_ms = ms;
+    ESP_LOGI(TAG, "Періодичність пінгу: %u сек.", (unsigned)(ms / 1000));
+    ping_request_now();   // новий відлік — від найближчого пінгу
+    return storage_save_ping_interval(ms);
 }
 
 void ping_request_now()
@@ -316,7 +342,8 @@ void ping_poll()
         ESP_LOGI(TAG, "Зв'язок з Cloudflare відновлено — сповіщення в Telegram");
         post_cf_event(TgEventType::CfRestored, fail_s, 0);
     }
-    s_next_mono_us = now + static_cast<int64_t>(ok ? cfg::kPingIntervalSec : cfg::kPingRetrySec) * 1000000;
+    s_next_mono_us = now + (ok ? static_cast<int64_t>(s_interval_ms.load()) * 1000
+                               : static_cast<int64_t>(cfg::kPingRetrySec) * 1000000);
 }
 
 void ping_post_test_event()

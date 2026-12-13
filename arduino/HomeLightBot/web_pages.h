@@ -132,12 +132,16 @@ input:focus,select:focus{border-color:#5ea8ff;background:#141b24;box-shadow:0 0 
 <input type="url" name="url" id="purl" maxlength="120" autocomplete="off" placeholder="https://назва.піддомен.workers.dev">
 <label>Ключ (PING_KEY)</label>
 <input type="password" name="key" id="pkey" maxlength="64" autocomplete="off" placeholder="лише латинські літери й цифри">
+<label>Періодичність ping кожні Х сек.</label>
+<input type="number" name="interval" id="pint" min="120" max="1800" step="1" inputmode="numeric" required>
+<div class="muted" id="pinth"></div>
 <input type="submit" class="btn" value="ЗБЕРЕГТИ">
 </form>
 <button class="btn sec" id="ptest">Перевірити зв'язок зараз</button>
 <button class="btn sec" id="poff">Вимкнути синхронізацію з Cloudflare</button>
 <div class="msg" id="pgm"></div>
-<p class="muted">Плата пінгує Worker раз на <span id="pmin">5</span> хв. Якщо пінгу немає годину (немає світла,
+<p class="muted">Плата пінгує Worker із заданою періодичністю (від 120 сек. = 2 хв до 1800 сек. = 30 хв;
+частіше — перевищить безкоштовний ліміт Cloudflare). Якщо пінгу немає годину (немає світла,
 інтернету чи плата зависла), Worker сам надішле сповіщення в Telegram окремим ботом. Як налаштувати
 Worker — cloudflare_algoritm.md у проєкті. Порожнє поле ключа — не змінювати.</p>
 </div>
@@ -278,7 +282,7 @@ $('nopwlink').onclick=e=>{e.preventDefault();document.querySelector('nav button[
 async function refresh(){
  try{
   const s=await api('/api/status');
-  const p=$('pw');p.textContent=s.power?'💡 Світло є':'🔴 Світла нема';p.className='big '+(s.power?'ok':'bad');
+  const p=$('pw');p.textContent=s.power?'💡 Світло є':'🔴 Світла немає';p.className='big '+(s.power?'ok':'bad');
   set('since',(s.power?'З ':(s.since.startsWith('невідомо')?'Початок відключення: ':'Відключення з '))+s.since+(s.cur_out?' · триває '+s.cur_out:''));
   set('outages',s.outages);set('last',s.last_out);set('time',s.time);
   set('wifi',s.wifi?(s.ssid+', '+s.rssi+' dBm'):(s.ssid?'немає з\'єднання з «'+s.ssid+'»':'мережу не задано'));
@@ -312,18 +316,23 @@ async function loadTg(){
 }
 async function loadPing(){
  try{const p=await api('/api/ping');
-  $('purl').value=p.url;set('pmin',p.interval_min);
+  $('purl').value=p.url;$('pint').value=p.interval_s;$('pint').min=p.interval_min_s;$('pint').max=p.interval_max_s;pintHint();
   $('pkey').placeholder=p.key_hint?('…'+p.key_hint+' (порожньо — не змінювати)'):'лише латинські літери й цифри';
   $('poff').classList.toggle('hidden',!p.url);}catch(e){}
 }
 // Результат пінгу — через кілька секунд, у повідомленні під кнопками
 function pingResult(){setTimeout(async()=>{try{const s=await api('/api/status');
  if(s.ping_on)msg('pgm','Зв\'язок з Cloudflare: '+s.ping,!s.ping.startsWith('помилка'));refresh();}catch(x){}},5000);}
+// Підказка: секунди -> хвилини і кількість пінгів на добу
+function pintHint(){const v=+$('pint').value;
+ set('pinth',v>0?('= '+(v/60).toFixed(v%60?1:0)+' хв, ~'+Math.round(86400/v)+' пінгів на добу'):'');}
+$('pint').oninput=pintHint;
 $('pgf').onsubmit=async e=>{e.preventDefault();
- const k=$('pkey').value.trim();
+ const k=$('pkey').value.trim(),iv=+$('pint').value;
+ if(!(iv>=+$('pint').min&&iv<=+$('pint').max)){msg('pgm','Періодичність — від '+$('pint').min+' до '+$('pint').max+' сек.',false);return;}
  if(!$('purl').value.trim()){msg('pgm','Введіть адресу Worker\'а',false);return;}
  if(k&&!/^[A-Za-z0-9]{8,64}$/.test(k)){msg('pgm','Ключ — лише латинські літери й цифри (8–64 символи): спецсимволи в адресі ламаються',false);return;}
- try{const j=await api('/api/ping',{url:$('purl').value.trim(),key:k});
+ try{const j=await api('/api/ping',{url:$('purl').value.trim(),key:k,interval:String(iv)});
   if(j.ok){$('pkey').value='';msg('pgm','Збережено ✅ Перевіряю зв\'язок…',true);loadPing();pingResult();}
   else msg('pgm',j.error,false);}catch(x){}
 };

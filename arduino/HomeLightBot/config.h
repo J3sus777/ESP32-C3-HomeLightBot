@@ -130,7 +130,9 @@ constexpr int64_t kHeapAlertRepeatSec = 24 * 3600;     // не частіше р
 // ---------------- NVS ----------------
 constexpr const char *kNvsNamespace = "lw";
 // Бот Cloudflare (cloudflare_algoritm.md). Безкоштовний KV — 1000 записів на добу: пінг не частіше раз на 2 хв.
-constexpr uint32_t kPingIntervalSec = 5 * 60;   // пінг
+constexpr uint32_t kPingIntervalDefaultMs = 5 * 60 * 1000;   // пінг за замовчуванням (змінюється у веб-інтерфейсі)
+constexpr uint32_t kPingIntervalMinMs = 2 * 60 * 1000;       // ліміт KV: 1000 записів на добу
+constexpr uint32_t kPingIntervalMaxMs = 30 * 60 * 1000;      // Worker сповіщає після 60 хв без пінгу
 constexpr uint32_t kPingRetrySec = 60;          // повтор після помилки (у KV пише лише успішний пінг)
 constexpr int kPingHttpTimeoutMs = 10000;
 constexpr size_t kPingUrlMaxLen = 120;

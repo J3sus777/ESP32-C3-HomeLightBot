@@ -1,4 +1,4 @@
-// Бот Cloudflare: пінг GET <Worker>/ping?key=<ключ> раз на cfg::kPingIntervalSec.
+// Бот Cloudflare: пінг GET <Worker>/ping?key=<ключ> із заданою періодичністю.
 // Без пінгу годину Worker сам сповіщає в Telegram (cloudflare_algoritm.md).
 #pragma once
 
@@ -19,6 +19,7 @@ struct PingInfo {
     bool last_ok;                       // результат останньої спроби
     char error[72];                     // текст останньої помилки
     uint32_t ok_count, fail_count;      // з запуску
+    uint32_t interval_ms;               // періодичність пінгу
 };
 
 void ping_init();   // налаштування з NVS — до старту задач
@@ -29,6 +30,9 @@ bool ping_key_valid(const char *key);
 
 // Зберегти (NVS) і застосувати. Порожня адреса — вимкнути пінг; порожній ключ — залишити поточний.
 esp_err_t ping_set(const char *url, const char *key);
+// Періодичність пінгу, мс (cfg::kPingIntervalMinMs…kPingIntervalMaxMs); зберігається в NVS
+bool ping_interval_valid(uint32_t ms);
+esp_err_t ping_set_interval(uint32_t ms);
 
 void ping_get_info(PingInfo *out);
 void ping_request_now();   // пінг якнайшвидше (кнопка «Перевірити», команда ping)

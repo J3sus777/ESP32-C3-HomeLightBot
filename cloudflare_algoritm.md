@@ -1,6 +1,6 @@
 # Бот Cloudflare для HomeLightBot (Cloudflare Workers)
 
-Плата раз на 5 хв надсилає пінг скрипту на Cloudflare. Якщо пінгу немає **60 хв**, скрипт надсилає
+Плата періодично (за замовчуванням раз на 5 хв) надсилає пінг скрипту на Cloudflare. Якщо пінгу немає **60 хв**, скрипт надсилає
 сповіщення в Telegram (окремим ботом) власнику і, якщо задано, в групу. Коли пінг відновиться — ще одне
 сповіщення з тривалістю обриву.
 
@@ -66,104 +66,65 @@ Cloudflare.
 // власнику (CHAT_ID) і, якщо задано, в групу (GROUP_ID).
 // Діагностика: /diag — що налаштовано (без секретів); /test?key=… — тестове повідомлення в Telegram.
 export default {
+  // Пінг від плати: GET /ping?key=PING_KEY
   async fetch(req, env) {
     const url = new URL(req.url);
+    if (url.pathname !== '/ping') return new Response('Not found', { status: 404 });
+    if (!env.PING_KEY || url.searchParams.get('key') !== env.PING_KEY)
+      return new Response('Forbidden', { status: 403 });
 
-    // 1. Діагностика налаштувань — без ключа, секретів не показує
-    if (url.pathname === '/diag') {
-      const last = env.KV ? Number(await env.KV.get('last_ping') || 0) : 0;
-      return json({
-        PING_KEY: env.PING_KEY ? `задано, ${String(env.PING_KEY).trim().length} символів` : 'НЕ ЗАДАНО',
-        PING_KEY_ok_chars: env.PING_KEY ? /^[A-Za-z0-9]+$/.test(String(env.PING_KEY).trim()) : null,
-        TG_TOKEN: env.TG_TOKEN ? 'задано' : 'НЕ ЗАДАНО',
-        CHAT_ID: env.CHAT_ID || 'НЕ ЗАДАНО',
-        GROUP_ID: env.GROUP_ID || '(не задано — лише власнику)',
-        TIMEOUT_MIN: Number(env.TIMEOUT_MIN || 60),
-        KV: env.KV ? 'підключено' : 'НЕ ПІДКЛЮЧЕНО (Bindings → KV namespace, Variable name = KV)',
-        last_ping: last ? fmt(last) : 'ще не було',
-        down: env.KV ? !!(await env.KV.get('down')) : null,
-      });
-    }
-
-    if (url.pathname !== '/ping' && url.pathname !== '/test') return new Response('Not found', { status: 404 });
-
-    // 2. Перевірка ключа (пробіли й переноси по краях ігноруються)
-    const expected = String(env.PING_KEY || '').trim();
-    const got = String(url.searchParams.get('key') || '').trim();
-    if (!expected) return new Response('Forbidden: PING_KEY не задано (Settings → Variables and Secrets, потім Deploy)', { status: 403 });
-    if (got !== expected)
-      return new Response(`Forbidden: неправильний ключ (отримано ${got.length} символів, очікується ${expected.length}). ` +
-        'Ключ — лише латинські літери й цифри, без < > і пробілів.', { status: 403 });
-
-    // 3. Тест зв'язку з Telegram: надсилає повідомлення і показує відповідь Telegram
-    if (url.pathname === '/test') {
-      const text = `✅ Тест бота Cloudflare HomeLightBot\n🕐 ${fmt(Date.now())}`;
-      const owner = await send(env, env.CHAT_ID, text);
-      const group = env.GROUP_ID ? await send(env, env.GROUP_ID, text) : '(GROUP_ID не задано)';
-      return json({ owner, group });
-    }
-
-    // 4. Пінг від плати
-    if (!env.KV) return new Response('KV не підключено: Settings → Bindings → KV namespace, Variable name = KV', { status: 500 });
     const now = Date.now();
     const prev = Number(await env.KV.get('last_ping') || 0);
     await env.KV.put('last_ping', String(now));
+
+    // Був зафіксований обрив — повідомити про відновлення
     if (await env.KV.get('down')) {
-      const r = await notify(env,
-        `🟢 Зв'язок з HomeLightBot відновлено\n\n` +
+      const ok = await notify(env,
+        `✅ Інтернет Зв'язок відновлено\n\n` +
         `⏱ Не було на зв'язку: ${dur(now - prev)}\n` +
         `🕐 Останній пінг перед обривом: ${fmt(prev)}`);
-      if (r) await env.KV.delete('down');
+      if (ok) await env.KV.delete('down');
     }
     return new Response('ok');
   },
 
   // Cron: перевірка, чи давно був пінг
   async scheduled(event, env, ctx) {
-    if (!env.KV) return;
     const last = Number(await env.KV.get('last_ping') || 0);
     if (!last) return;                                   // плата ще жодного разу не пінгувала
     const timeoutMs = Number(env.TIMEOUT_MIN || 60) * 60000;
     if (Date.now() - last < timeoutMs) return;
     if (await env.KV.get('down')) return;                // уже повідомили
     const ok = await notify(env,
-      `⚠️ Зв'язок з HomeLightBot втрачено\n\n` +
+      `⚠️ Втрачено інтернет Зв'язок\n\n` +
       `📵 Плата не виходить на зв'язок вже ${dur(Date.now() - last)}\n` +
-      `🕐 Останній пінг: ${fmt(last)}\n\n` +
-      `Можливо, немає інтернету або відсутнє живлення роутера чи плати.`);
+      `🕐 Останній успішний пінг: ${fmt(last)}\n\n` +
+      `Можлива причина, відсутнє живлення роутера чи плати.`);
     if (ok) await env.KV.put('down', String(Date.now())); // власник не отримав — спробуємо в наступному Cron
   },
 };
 
-// Власнику і (якщо задано) в групу; true — якщо власник отримав. Помилка з групою не блокує власника.
+// Надсилає власнику і (якщо задано) в групу. true — якщо власник отримав повідомлення.
+// Помилка лише з групою (бота не додали / видалили) не блокує сповіщення власнику і не спричиняє повторів.
 async function notify(env, text) {
-  const owner = await send(env, env.CHAT_ID, text);
+  const ownerOk = await send(env, env.CHAT_ID, text);
   if (env.GROUP_ID) await send(env, env.GROUP_ID, text);
-  return owner === 'ok';
+  return ownerOk;
 }
 
-// 'ok' або текст помилки від Telegram
 async function send(env, chatId, text) {
-  if (!env.TG_TOKEN) return 'TG_TOKEN не задано';
-  if (!chatId) return 'chat_id не задано';
   try {
-    const r = await fetch(`https://api.telegram.org/bot${String(env.TG_TOKEN).trim()}/sendMessage`, {
+    const r = await fetch(`https://api.telegram.org/bot${env.TG_TOKEN}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: String(chatId).trim(), text }),
+      body: JSON.stringify({ chat_id: chatId, text }),
     });
-    if (r.ok) return 'ok';
-    const body = await r.text();
-    console.log(`Telegram ${chatId}: HTTP ${r.status} ${body}`);
-    return `HTTP ${r.status}: ${body}`;
+    if (!r.ok) console.log(`Telegram ${chatId}: HTTP ${r.status} ${await r.text()}`);
+    return r.ok;
   } catch (e) {
     console.log(`Telegram ${chatId}: ${e}`);
-    return String(e);
+    return false;
   }
-}
-
-function json(o) {
-  return new Response(JSON.stringify(o, null, 2), { headers: { 'Content-Type': 'application/json; charset=utf-8' } });
 }
 
 function fmt(ms) {
@@ -254,7 +215,7 @@ Worker → **Settings → Trigger Events → Add → Cron Triggers** → `*/5 * 
 
 ## Крок 8. Пінг із плати
 
-Плата має раз на 5 хв робити HTTPS-запит:
+Плата періодично (за замовчуванням раз на 5 хв) робить HTTPS-запит:
 
 ```
 GET https://webhookhomelightbot.<піддомен>.workers.dev/ping?key=<PING_KEY>
@@ -265,6 +226,8 @@ GET https://webhookhomelightbot.<піддомен>.workers.dev/ping?key=<PING_KE
 1. Веб-інтерфейс плати → вкладка **«Налаштування синхронізації»** → картка **«Налаштування Cloudflare»**:
    - **Адреса Worker'а:** `https://webhookhomelightbot.<піддомен>.workers.dev` (`/ping` плата додасть сама);
    - **Ключ (PING_KEY):** той самий, що у Worker'і;
+   - **Періодичність ping кожні Х сек.:** від `120` (2 хв) до `1800` (30 хв), за замовчуванням `300`
+     (5 хв). Частіше 2 хв не можна — 1000 записів KV на добу; рідше 30 хв — Worker сповіщає після 60 хв;
    - **Зберегти**. Перший пінг — за кілька секунд.
 
    Або в Serial Monitor: `ping_set https://webhookhomelightbot.<піддомен>.workers.dev КЛЮЧ`.

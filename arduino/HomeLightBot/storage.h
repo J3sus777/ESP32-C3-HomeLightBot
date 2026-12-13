@@ -71,3 +71,5 @@ esp_err_t storage_save_sched_ok(int64_t ts);
 // Бот Cloudflare: адреса Worker'а і ключ пінгу (порожня адреса — пінг вимкнено)
 esp_err_t storage_load_ping(char *url, size_t url_size, char *key, size_t key_size);
 esp_err_t storage_save_ping(const char *url, const char *key);
+esp_err_t storage_load_ping_interval(uint32_t *ms);   // 0 — не задано
+esp_err_t storage_save_ping_interval(uint32_t ms);
