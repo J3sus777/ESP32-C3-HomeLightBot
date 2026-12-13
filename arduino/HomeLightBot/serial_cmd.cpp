@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 
 #include "esp_heap_caps.h"
 #include "esp_system.h"
@@ -93,6 +94,7 @@ static void cmd_help()
     out("  dst_test [summer]        - тестове сповіщення в Telegram про перехід на зимовий (літній) час");
     out("  ntp_test / mem_test      - тестове сповіщення в Telegram: немає NTP / проблеми з пам'яттю");
     out("  sched_test               - тестове сповіщення в Telegram: графік ДТЕК не оновлюється");
+    out("  sched_at ГГ:ХХ           - як графік оцінить відключення сьогодні о ГГ:ХХ (без Telegram)");
     out("  cf_test                  - тестове сповіщення в Telegram: немає зв'язку з Cloudflare");
     out("  tg_check                 - перевірити зв'язок з Telegram (без повідомлень у чат)");
     out("  sched_check              - перевірити зв'язок з дзеркалом графіка ДТЕК (завантажити графік зараз)");
@@ -355,6 +357,41 @@ static void execute(char *line)
         } else {
             ping_post_test_event();
             out("Тестове сповіщення «Немає зв'язку з Cloudflare» поставлено в чергу Telegram (з реальними даними)");
+        }
+    } else if (!strcmp(line, "sched_at")) {
+        int hh = -1;
+        int mm = -1;
+        time_t now = time(nullptr);
+        if (sscanf(args, "%d:%d", &hh, &mm) != 2 || hh < 0 || hh > 23 || mm < 0 || mm > 59 || now < 1700000000) {
+            out("Потрібно: sched_at 19:40 (і синхронізований час)");
+        } else {
+            struct tm tm;
+            localtime_r(&now, &tm);
+            tm.tm_hour = hh;
+            tm.tm_min = mm;
+            tm.tm_sec = 0;
+            tm.tm_isdst = -1;
+            SchedVerdict v = schedule_classify(static_cast<int64_t>(mktime(&tm)));
+            static const char *const kinds[] = {"черга не задана", "графік невідомий", "ЗА ГРАФІКОМ",
+                                                "можливе за графіком", "НЕ ЗА ГРАФІКОМ"};
+            auto hm = [](int64_t ts, char *buf) {
+                time_t x = static_cast<time_t>(ts);
+                struct tm t2;
+                localtime_r(&x, &t2);
+                if (ts > 0) {
+                    strftime(buf, 8, "%H:%M", &t2);
+                } else {
+                    strcpy(buf, "-");
+                }
+            };
+            char f[8];
+            char u[8];
+            char k[8];
+            hm(v.from_ts, f);
+            hm(v.until_ts, u);
+            hm(v.known_ts, k);
+            out("%02d:%02d: %s (черга %s), блок з %s до %s, графік відомий до %s", hh, mm,
+                kinds[static_cast<int>(v.kind)], v.group, f, u, k);
         }
     } else if (!strcmp(line, "sched_test")) {
         SchedInfo si;

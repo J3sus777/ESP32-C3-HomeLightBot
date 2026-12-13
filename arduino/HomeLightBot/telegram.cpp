@@ -334,11 +334,31 @@ static void append_day_schedule(const char *label, int day_offset, const char *m
 static void append_sched_verdict(int64_t off_ts)
 {
     SchedVerdict v = schedule_classify(off_ts);
-    char until[24] = "";
+    // Проміжок за графіком: "з 19:00 до 23:00"; кінець невідомий — до межі відомого графіка
+    char until[128] = "";
+    char a[16];
+    char b[16];
+    if (v.from_ts > 0) {
+        fmt_hhmm(v.from_ts, a, sizeof(a));
+    }
     if (v.until_ts > 0) {
-        char hm[16];
-        fmt_hhmm(v.until_ts, hm, sizeof(hm));
-        snprintf(until, sizeof(until), ", до %s", hm);
+        fmt_hhmm(v.until_ts, b, sizeof(b));
+        if (!strcmp(b, "00:00")) {
+            strcpy(b, "24:00");   // як у графіку ДТЕК
+        }
+        if (v.from_ts > 0) {
+            snprintf(until, sizeof(until), ", з %s до %s", a, b);
+        } else {
+            snprintf(until, sizeof(until), ", до %s", b);
+        }
+    } else if (v.from_ts > 0 && v.known_ts > 0) {
+        fmt_hhmm(v.known_ts, b, sizeof(b));
+        if (!strcmp(b, "00:00")) {
+            strcpy(b, "24:00");
+        }
+        snprintf(until, sizeof(until), ", з %s до %s, далі графік ще не опубліковано", a, b);
+    } else if (v.from_ts > 0) {
+        snprintf(until, sizeof(until), ", з %s", a);
     }
     switch (v.kind) {
     case SchedKind::NoGroup:

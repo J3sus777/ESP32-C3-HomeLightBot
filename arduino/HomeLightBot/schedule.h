@@ -19,6 +19,8 @@ enum class SchedKind : uint8_t {
 struct SchedVerdict {
     SchedKind kind;
     int64_t until_ts;   // коли за графіком мало з'явитися світло (0 — невідомо)
+    int64_t from_ts;    // початок блоку відключення за графіком (0 — невідомо)
+    int64_t known_ts;   // якщо until_ts = 0: до якого часу графік відомий (0 — невідомо)
     char group[kSchedGroupLen];
 };
 

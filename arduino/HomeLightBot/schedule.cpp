@@ -425,8 +425,9 @@ int64_t slot_start(int64_t ts)
 
 bool is_off(uint8_t s) { return s == kOff || s == kMaybe; }
 
-// Кінець блоку відключення, що містить ts: початок першої півгодини зі світлом; 0 — невідомо
-int64_t block_end(int64_t ts)
+// Кінець блоку відключення, що містить ts: початок першої півгодини зі світлом; 0 — невідомо.
+// known — до якого часу графік відомий, якщо кінець невідомий.
+int64_t block_end(int64_t ts, int64_t *known = nullptr)
 {
     int64_t t = slot_start(ts);
     for (int i = 0; i < kHalves * kDays; i++, t += kHalfSec) {
@@ -435,8 +436,25 @@ int64_t block_end(int64_t ts)
             return t;
         }
         if (s == kNone) {
+            if (known) {
+                *known = i > 0 ? t : 0;
+            }
             return 0;
         }
+    }
+    return 0;
+}
+
+// Початок блоку відключення, що містить ts: перша півгодина без світла поспіль; 0 — невідомо
+int64_t block_start(int64_t ts)
+{
+    int64_t t = slot_start(ts);
+    for (int i = 0; i < kHalves * kDays; i++) {
+        uint8_t prev = slot_at(t - kHalfSec);
+        if (prev == kOn || prev == kNone) {
+            return t;   // до відомого графіка — рахуємо від його початку
+        }
+        t -= kHalfSec;
     }
     return 0;
 }
@@ -1008,14 +1026,16 @@ SchedVerdict schedule_classify(int64_t ts)
         uint8_t s = slot_at(p);
         if (s == kOff) {
             v.kind = SchedKind::Planned;
-            v.until_ts = block_end(p);
+            v.until_ts = block_end(p, &v.known_ts);
+            v.from_ts = block_start(p);
             return v;
         }
     }
     for (int64_t p : probes) {
         if (slot_at(p) == kMaybe) {
             v.kind = SchedKind::Possible;
-            v.until_ts = block_end(p);
+            v.until_ts = block_end(p, &v.known_ts);
+            v.from_ts = block_start(p);
             return v;
         }
     }
