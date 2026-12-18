@@ -18,6 +18,7 @@ enum class TgEventType : uint8_t {
     SchedLost,     // ⚠️ тиждень не вдається завантажити графік ДТЕК для заданої черги
     CfLost,        // ⚠️ Telegram працює, а пінг бота Cloudflare — ні
     CfRestored,    // ✅ пінг бота Cloudflare відновився (після CfLost)
+    LoginFail,     // 🚨 невдалі спроби входу у веб-інтерфейс
 };
 
 struct TgEvent {
@@ -45,6 +46,7 @@ struct TgEvent {
     uint32_t mem_total;
     uint32_t mem_block;
     uint32_t mem_min;
+    char ip[16];            // LoginFail: IP пристрою, з якого вводили пароль
 };
 
 enum class TgTestResult : int { None = 0, Pending = 1, Ok = 2, Fail = 3 };

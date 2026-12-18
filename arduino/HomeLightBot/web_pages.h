@@ -213,7 +213,23 @@ outage-data-ua і оновлюється кожні 30 хв. Після змін
 <input type="password" name="repeat" minlength="8" maxlength="64" autocomplete="new-password" required>
 <input type="submit" class="btn" id="pwbtn" value="ЗМІНИТИ ПАРОЛЬ">
 </form>
+<button class="btn sec" id="pwrst">Скинути пароль</button>
 <div class="msg" id="pwm"></div>
+<p class="muted" id="pwrsth">Для скидання введіть поточний пароль у поле «Поточний пароль». Забули пароль —
+команда <code>pw_reset</code> у Serial Monitor (через USB).</p>
+</div>
+<div class="card">
+<h3>PIN-код для Telegram</h3>
+<div class="row"><span>Стан</span><span id="pinst">—</span></div>
+<form id="pinf">
+<label>Новий PIN-код (4–8 цифр)</label>
+<input type="password" name="pin" id="tgpin" inputmode="numeric" pattern="[0-9]{4,8}" minlength="4" maxlength="8" autocomplete="new-password" required>
+<input type="submit" class="btn" value="ЗБЕРЕГТИ PIN-КОД">
+</form>
+<button class="btn sec hidden" id="pinrst">Скинути PIN-код</button>
+<div class="msg" id="pinm"></div>
+<p class="muted">PIN-код потрібен для команд /queue (зміна черги) і /reboot (перезавантаження) у Telegram — лише
+власнику. Він окремий від пароля веб-інтерфейсу. Після скидання ці команди не працюють, доки не задасте новий.</p>
 </div>
 <div class="card" id="logoutc"><button class="btn sec" id="logout">Вийти</button></div>
 </section>
@@ -244,6 +260,7 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('section').forEach(s=>s.classList.toggle('hidden',s.id!==b.dataset.t));
  if(b.dataset.t==='tg'){loadTg();loadPing();}
  if(b.dataset.t==='wf'){loadWifi();if(!scanned)scan();}
+ if(b.dataset.t==='sec')loadPin();
 });
 const tgRes=['','надсилається…','тестове повідомлення доставлено ✅','не вдалося надіслати ❌'];
 let lastTest=0;
@@ -277,6 +294,7 @@ function applyPw(p){
  $('curwrap').classList.toggle('hidden',!p);$('cur').required=p;
  set('pwh',p?'Зміна пароля':'Задати пароль');$('pwbtn').value=p?'ЗМІНИТИ ПАРОЛЬ':'ЗАДАТИ ПАРОЛЬ';
  $('logoutc').classList.toggle('hidden',!p);
+ $('pwrst').classList.toggle('hidden',!p);$('pwrsth').classList.toggle('hidden',!p);
 }
 $('nopwlink').onclick=e=>{e.preventDefault();document.querySelector('nav button[data-t="sec"]').click();};
 async function refresh(){
@@ -355,6 +373,15 @@ $('tgchk').onclick=async()=>{try{const j=await api('/api/telegram/check',{});
  msg('tgm','Telegram не відповів за 15 с — перевірте журнал плати',false);}catch(x){}};
 $('test').onclick=async()=>{try{const j=await api('/api/telegram/test',{});
  msg('tgm',j.ok?tgRes[1]:j.error,j.ok);}catch(x){}};
+// PIN-код команд Telegram
+async function loadPin(){try{const p=await api('/api/tgpin');
+ set('pinst',p.pin_set?'задано ✅':'не задано — /queue і /reboot вимкнені');$('pinrst').classList.toggle('hidden',!p.pin_set);}catch(e){}}
+$('pinf').onsubmit=async e=>{e.preventDefault();
+ try{const j=await api('/api/tgpin',{pin:$('tgpin').value});$('tgpin').value='';
+  if(j.ok){msg('pinm','PIN-код збережено ✅',true);loadPin();}else msg('pinm',j.error,false);}catch(x){}};
+$('pinrst').onclick=async()=>{if(!await ask('Скинути PIN-код?\nКоманди /queue і /reboot у Telegram перестануть працювати, доки не задасте новий.'))return;
+ try{const j=await api('/api/tgpin/reset',{});
+  if(j.ok){msg('pinm','PIN-код скинуто',true);loadPin();}else msg('pinm',j.error,false);}catch(x){}};
 $('pwf').onsubmit=async e=>{e.preventDefault();const fd=new FormData(e.target);
  if(fd.get('new')!==fd.get('repeat')){msg('pwm','Паролі не збігаються',false);return;}
  const first=!hasPw;if(first)fd.delete('current');
@@ -362,6 +389,12 @@ $('pwf').onsubmit=async e=>{e.preventDefault();const fd=new FormData(e.target);
   if(j.ok){e.target.reset();msg('pwm',first?'Пароль задано ✅':'Пароль змінено ✅',true);if(first)applyPw(true);}
   else msg('pwm',j.error,false);}catch(x){}
 };
+$('pwrst').onclick=async()=>{const c=$('cur').value;
+ if(!c){msg('pwm','Введіть поточний пароль у поле «Поточний пароль»',false);$('cur').focus();return;}
+ if(!await ask('Скинути пароль веб-інтерфейсу?\nСторінку зможе відкрити будь-хто у вашій Wi-Fi мережі, доки не задасте новий пароль.'))return;
+ try{const j=await api('/api/password/reset',{current:c});
+  if(j.ok){$('pwf').reset();applyPw(false);msg('pwm','Пароль скинуто. Задайте новий, щоб захистити сторінку',true);}
+  else msg('pwm',j.error,false);}catch(x){}};
 let apPass='',apOn=false,apShown=false,savedSsid='',scanned=false,scanning=false,netList=[];
 async function loadWifi(){
  try{const w=await api('/api/wifi');

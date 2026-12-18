@@ -38,6 +38,10 @@ esp_err_t storage_save_stats(const OutageStats &in);
 esp_err_t storage_load_password(uint8_t hash[kPwHashLen], uint8_t salt[kPwSaltLen]);
 esp_err_t storage_save_password(const uint8_t hash[kPwHashLen], const uint8_t salt[kPwSaltLen]);
 esp_err_t storage_clear_password();
+// PIN-код команд Telegram (той самий формат: SHA-256 + сіль)
+esp_err_t storage_load_pin(uint8_t hash[kPwHashLen], uint8_t salt[kPwSaltLen]);
+esp_err_t storage_save_pin(const uint8_t hash[kPwHashLen], const uint8_t salt[kPwSaltLen]);
+esp_err_t storage_clear_pin();
 
 // Графік відключень: черга ("6.1") і збережений графік (blob модуля schedule)
 esp_err_t storage_load_sched_group(char *buf, size_t size);

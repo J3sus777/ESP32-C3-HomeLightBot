@@ -16,6 +16,8 @@ static constexpr const char *kKeyChat = "chat_id";
 static constexpr const char *kKeyGroup = "group_id";
 static constexpr const char *kKeyPwHash = "pw_hash";
 static constexpr const char *kKeyPwSalt = "pw_salt";
+static constexpr const char *kKeyPinHash = "pin_hash";
+static constexpr const char *kKeyPinSalt = "pin_salt";
 static constexpr const char *kKeyOutCnt = "outage_cnt";
 static constexpr const char *kKeyOffTs = "off_ts";
 static constexpr const char *kKeyOutFlag = "outage_flag";
@@ -166,6 +168,53 @@ esp_err_t storage_save_stats(const OutageStats &in)
         ESP_LOGE(TAG, "Не вдалося зберегти статистику: %s", esp_err_to_name(err));
     }
     return err;
+}
+
+static esp_err_t load_hash(const char *kh, const char *ks, uint8_t hash[kPwHashLen], uint8_t salt[kPwSaltLen])
+{
+    NvsSession s(NVS_READONLY);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    size_t hl = kPwHashLen;
+    size_t sl = kPwSaltLen;
+    esp_err_t err = nvs_get_blob(s.h(), kh, hash, &hl);
+    if (err == ESP_OK) {
+        err = nvs_get_blob(s.h(), ks, salt, &sl);
+    }
+    if (err == ESP_OK && (hl != kPwHashLen || sl != kPwSaltLen)) {
+        err = ESP_ERR_NVS_NOT_FOUND;
+    }
+    return err;
+}
+
+esp_err_t storage_load_pin(uint8_t hash[kPwHashLen], uint8_t salt[kPwSaltLen])
+{
+    return load_hash(kKeyPinHash, kKeyPinSalt, hash, salt);
+}
+
+esp_err_t storage_save_pin(const uint8_t hash[kPwHashLen], const uint8_t salt[kPwSaltLen])
+{
+    NvsSession s(NVS_READWRITE);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    esp_err_t err = nvs_set_blob(s.h(), kKeyPinSalt, salt, kPwSaltLen);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(s.h(), kKeyPinHash, hash, kPwHashLen);
+    }
+    return err == ESP_OK ? nvs_commit(s.h()) : err;
+}
+
+esp_err_t storage_clear_pin()
+{
+    NvsSession s(NVS_READWRITE);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    nvs_erase_key(s.h(), kKeyPinHash);
+    nvs_erase_key(s.h(), kKeyPinSalt);
+    return nvs_commit(s.h());
 }
 
 esp_err_t storage_load_password(uint8_t hash[kPwHashLen], uint8_t salt[kPwSaltLen])

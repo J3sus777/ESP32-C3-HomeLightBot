@@ -59,6 +59,7 @@ void app_reset_settings()
     storage_clear_telegram();
     ping_set("", "");
     storage_clear_password();
+    storage_clear_pin();
     TelegramSettings empty = {};
     state_set_telegram(empty);
     telegram_notify_settings_changed();
@@ -94,6 +95,7 @@ static void cmd_help()
     out("  dst_test [summer]        - тестове сповіщення в Telegram про перехід на зимовий (літній) час");
     out("  ntp_test / mem_test      - тестове сповіщення в Telegram: немає NTP / проблеми з пам'яттю");
     out("  sched_test               - тестове сповіщення в Telegram: графік ДТЕК не оновлюється");
+    out("  login_test               - тестове сповіщення в Telegram: невдалі спроби входу");
     out("  sched_at ГГ:ХХ           - як графік оцінить відключення сьогодні о ГГ:ХХ (без Telegram)");
     out("  cf_test                  - тестове сповіщення в Telegram: немає зв'язку з Cloudflare");
     out("  tg_check                 - перевірити зв'язок з Telegram (без повідомлень у чат)");
@@ -103,6 +105,7 @@ static void cmd_help()
     out("  ping_off                 - вимкнути пінг бота Cloudflare");
     out("  ping_interval <сек.>     - періодичність пінгу: %u...%u сек. (зараз - команда ping)",
         (unsigned)(cfg::kPingIntervalMinMs / 1000), (unsigned)(cfg::kPingIntervalMaxMs / 1000));
+    out("  pw_reset                 - скинути пароль веб-інтерфейсу (якщо забули), решта налаштувань лишається");
     out("  settings_reset           - скинути Telegram, бота Cloudflare, пароль веб-інтерфейсу;");
     out("                             пароль точки доступу -> стандартний");
 }
@@ -351,6 +354,20 @@ static void execute(char *line)
     } else if (!strcmp(line, "ping_off")) {
         ping_set("", "");
         out("Пінг бота Cloudflare вимкнено");
+    } else if (!strcmp(line, "login_test")) {
+        if (!state_telegram_configured()) {
+            out("Telegram не налаштовано — сповіщення нікуди надсилати");
+        } else {
+            TgEvent ev = {};
+            ev.type = TgEventType::LoginFail;
+            ev.lost_boot_mono_us = -1;
+            ev.off_mono_us = -1;
+            ev.ts = time(nullptr);
+            ev.mono_us = esp_timer_get_time();
+            snprintf(ev.ip, sizeof(ev.ip), "192.168.1.100");
+            telegram_post(ev);
+            out("Тестове сповіщення «Невдалі спроби входу» поставлено в чергу");
+        }
     } else if (!strcmp(line, "cf_test")) {
         if (!state_telegram_configured()) {
             out("Telegram не налаштовано — сповіщення нікуди надсилати");
@@ -450,6 +467,9 @@ static void execute(char *line)
         net_clear_credentials();
         delay(500);
         esp_restart();
+    } else if (!strcmp(line, "pw_reset")) {
+        auth_clear_password();
+        out("Пароль веб-інтерфейсу скинуто. Відкрийте веб-інтерфейс і задайте новий (вкладка «Безпека»)");
     } else if (!strcmp(line, "settings_reset")) {
         app_reset_settings();
         out("Готово: Telegram, бота Cloudflare і пароль веб-інтерфейсу скинуто, пароль точки доступу - стандартний");

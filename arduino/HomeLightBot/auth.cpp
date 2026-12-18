@@ -34,6 +34,11 @@ static uint8_t s_salt[kPwSaltLen];
 static int s_fails = 0;
 static int64_t s_lock_until_us = 0;
 static Session s_sessions[cfg::kMaxSessions];
+static bool s_has_pin = false;
+static uint8_t s_pin_hash[kPwHashLen];
+static uint8_t s_pin_salt[kPwSaltLen];
+static int s_pin_fails = 0;
+static int64_t s_pin_lock_until_us = 0;
 
 namespace {
 class Guard {
@@ -99,6 +104,8 @@ void auth_init()
     Guard g;
     s_has_pw = storage_load_password(s_hash, s_salt) == ESP_OK;
     memset(s_sessions, 0, sizeof(s_sessions));
+    s_has_pin = storage_load_pin(s_pin_hash, s_pin_salt) == ESP_OK;
+    ESP_LOGI(TAG, "PIN-код команд Telegram %s", s_has_pin ? "задано" : "не задано");
     ESP_LOGI(TAG, "Пароль веб-інтерфейсу %s", s_has_pw ? "задано" : "ще не задано — створіть його при першому вході");
 }
 
@@ -133,8 +140,11 @@ esp_err_t auth_set_password(const char *password)
     return ESP_OK;
 }
 
-AuthResult auth_check_password(const char *password, uint32_t *lock_left_s)
+AuthResult auth_check_password(const char *password, uint32_t *lock_left_s, bool *just_locked)
 {
+    if (just_locked) {
+        *just_locked = false;
+    }
     int64_t now = esp_timer_get_time();
     {
         Guard g;
@@ -165,6 +175,9 @@ AuthResult auth_check_password(const char *password, uint32_t *lock_left_s)
         ESP_LOGW(TAG, "%d невдалих спроб входу — блокування на %u с", cfg::kMaxLoginFails, (unsigned)cfg::kLoginLockSec);
         if (lock_left_s) {
             *lock_left_s = cfg::kLoginLockSec;
+        }
+        if (just_locked) {
+            *just_locked = true;
         }
         return AuthResult::Locked;
     }
@@ -244,4 +257,130 @@ void auth_reset()
     memset(s_sessions, 0, sizeof(s_sessions));
     s_fails = 0;
     s_lock_until_us = 0;
+    s_has_pin = false;
+    memset(s_pin_hash, 0, sizeof(s_pin_hash));
+    memset(s_pin_salt, 0, sizeof(s_pin_salt));
+    s_pin_fails = 0;
+    s_pin_lock_until_us = 0;
+}
+
+esp_err_t auth_clear_password()
+{
+    esp_err_t err = storage_clear_password();
+    Guard g;
+    s_has_pw = false;
+    memset(s_hash, 0, sizeof(s_hash));
+    memset(s_salt, 0, sizeof(s_salt));
+    memset(s_sessions, 0, sizeof(s_sessions));
+    s_fails = 0;
+    s_lock_until_us = 0;
+    ESP_LOGW(TAG, "Пароль веб-інтерфейсу скинуто");
+    return err;
+}
+
+bool auth_pin_valid_format(const char *pin)
+{
+    size_t n = strlen(pin);
+    if (n < cfg::kTgPinMinLen || n > cfg::kTgPinMaxLen) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (pin[i] < '0' || pin[i] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool auth_has_pin()
+{
+    Guard g;
+    return s_has_pin;
+}
+
+esp_err_t auth_set_pin(const char *pin)
+{
+    if (!auth_pin_valid_format(pin)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint8_t salt[kPwSaltLen];
+    uint8_t hash[kPwHashLen];
+    esp_fill_random(salt, sizeof(salt));
+    if (!hash_password(pin, salt, hash)) {
+        return ESP_FAIL;
+    }
+    esp_err_t err = storage_save_pin(hash, salt);
+    if (err != ESP_OK) {
+        return err;
+    }
+    Guard g;
+    memcpy(s_pin_hash, hash, sizeof(s_pin_hash));
+    memcpy(s_pin_salt, salt, sizeof(s_pin_salt));
+    s_has_pin = true;
+    s_pin_fails = 0;
+    s_pin_lock_until_us = 0;
+    ESP_LOGI(TAG, "PIN-код команд Telegram збережено");
+    return ESP_OK;
+}
+
+esp_err_t auth_clear_pin()
+{
+    esp_err_t err = storage_clear_pin();
+    Guard g;
+    s_has_pin = false;
+    memset(s_pin_hash, 0, sizeof(s_pin_hash));
+    memset(s_pin_salt, 0, sizeof(s_pin_salt));
+    s_pin_fails = 0;
+    s_pin_lock_until_us = 0;
+    ESP_LOGW(TAG, "PIN-код команд Telegram скинуто");
+    return err;
+}
+
+bool auth_pin_locked(uint32_t *lock_left_s)
+{
+    int64_t now = esp_timer_get_time();
+    Guard g;
+    if (now >= s_pin_lock_until_us) {
+        return false;
+    }
+    if (lock_left_s) {
+        *lock_left_s = static_cast<uint32_t>((s_pin_lock_until_us - now) / 1000000 + 1);
+    }
+    return true;
+}
+
+AuthResult auth_check_pin(const char *pin, int *left_tries, uint32_t *lock_left_s)
+{
+    if (auth_pin_locked(lock_left_s)) {
+        return AuthResult::Locked;
+    }
+    uint8_t hash[kPwHashLen];
+    uint8_t salt[kPwSaltLen];
+    bool has;
+    {
+        Guard g;
+        has = s_has_pin;
+        memcpy(salt, s_pin_salt, sizeof(salt));
+    }
+    bool ok = has && strlen(pin) <= cfg::kTgPinMaxLen && hash_password(pin, salt, hash);
+    Guard g;
+    if (ok && const_time_eq(hash, s_pin_hash, kPwHashLen)) {
+        s_pin_fails = 0;
+        return AuthResult::Ok;
+    }
+    if (++s_pin_fails >= cfg::kTgPinMaxFails) {
+        s_pin_fails = 0;
+        s_pin_lock_until_us = esp_timer_get_time() + static_cast<int64_t>(cfg::kTgPinLockSec) * 1000000;
+        ESP_LOGW(TAG, "%d невірних PIN-кодів у Telegram — блокування на %u хв", cfg::kTgPinMaxFails,
+                 (unsigned)(cfg::kTgPinLockSec / 60));
+        if (lock_left_s) {
+            *lock_left_s = cfg::kTgPinLockSec;
+        }
+        return AuthResult::Locked;
+    }
+    ESP_LOGW(TAG, "Невірний PIN-код у Telegram (%d/%d)", s_pin_fails, cfg::kTgPinMaxFails);
+    if (left_tries) {
+        *left_tries = cfg::kTgPinMaxFails - s_pin_fails;
+    }
+    return AuthResult::Wrong;
 }

@@ -60,8 +60,15 @@ constexpr size_t kHttpMaxBody = 512;
 constexpr size_t kHttpChunk = 1024;
 constexpr size_t kPwMinLen = 8;
 constexpr size_t kPwMaxLen = 64;
-constexpr int kMaxLoginFails = 5;
-constexpr uint32_t kLoginLockSec = 60;
+constexpr int kMaxLoginFails = 3;                    // невірних паролів до блокування і сповіщення
+constexpr uint32_t kLoginLockSec = 5 * 60;
+constexpr uint32_t kLoginAlertRepeatSec = 15 * 60;   // сповіщення про спроби входу — не частіше
+// PIN-код для /queue і /reboot у Telegram
+constexpr size_t kTgPinMinLen = 4;
+constexpr size_t kTgPinMaxLen = 8;
+constexpr uint32_t kTgPinTtlSec = 120;          // скільки чекати на введення PIN
+constexpr int kTgPinMaxFails = 3;               // невірних спроб до блокування
+constexpr uint32_t kTgPinLockSec = 15 * 60;     // блокування після kTgPinMaxFails
 constexpr uint32_t kSessionTtlSec = 24 * 3600;
 constexpr size_t kMaxSessions = 3;
 constexpr const char *kSessionCookie = "lw_sid";

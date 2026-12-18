@@ -8,6 +8,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
+#include "lwip/sockets.h"
 #include "hlb_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -125,6 +126,48 @@ static bool require_auth(httpd_req_t *req)
         return false;
     }
     return true;
+}
+
+// IP клієнта (IPv4; для IPv6 з вбудованою IPv4 — її частина)
+static void client_ip(httpd_req_t *req, char *out, size_t size)
+{
+    out[0] = '\0';
+    int fd = httpd_req_to_sockfd(req);
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof(ss);
+    if (fd < 0 || getpeername(fd, reinterpret_cast<struct sockaddr *>(&ss), &len) != 0) {
+        return;
+    }
+    if (ss.ss_family == AF_INET) {
+        inet_ntop(AF_INET, &reinterpret_cast<struct sockaddr_in *>(&ss)->sin_addr, out, size);
+    }
+#if LWIP_IPV6
+    else if (ss.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a6 = reinterpret_cast<struct sockaddr_in6 *>(&ss);
+        const uint8_t *b = reinterpret_cast<const uint8_t *>(&a6->sin6_addr);
+        snprintf(out, size, "%u.%u.%u.%u", b[12], b[13], b[14], b[15]);
+    }
+#endif
+}
+
+// Сповіщення власнику і в групу: спроба увімкнула блокування входу (не частіше kLoginAlertRepeatSec)
+static void login_fail_alert(httpd_req_t *req, bool just_locked)
+{
+    static int64_t last_us = -1;
+    int64_t now = esp_timer_get_time();
+    if (!just_locked || (last_us >= 0 && now - last_us < static_cast<int64_t>(cfg::kLoginAlertRepeatSec) * 1000000)) {
+        return;
+    }
+    last_us = now;
+    TgEvent ev = {};
+    ev.type = TgEventType::LoginFail;
+    ev.lost_boot_mono_us = -1;
+    ev.off_mono_us = -1;
+    ev.ts = time(nullptr);
+    ev.mono_us = now;
+    client_ip(req, ev.ip, sizeof(ev.ip));
+    ESP_LOGW(TAG, "Блокування входу: %d невірні паролі з %s", cfg::kMaxLoginFails, ev.ip[0] ? ev.ip : "?");
+    telegram_post(ev);
 }
 
 static void url_decode(char *s)
@@ -285,11 +328,13 @@ static esp_err_t h_login(httpd_req_t *req)
     }
     form_get(body, "password", pw, sizeof(pw));
     uint32_t left = 0;
-    AuthResult r = auth_check_password(pw, &left);
+    bool just_locked = false;
+    AuthResult r = auth_check_password(pw, &left, &just_locked);
     memset(pw, 0, sizeof(pw));
+    login_fail_alert(req, just_locked);
     if (r == AuthResult::Locked) {
         char msg[96];
-        snprintf(msg, sizeof(msg), "Забагато спроб. Зачекайте %u с", (unsigned)left);
+        snprintf(msg, sizeof(msg), "Забагато невірних паролів. Вхід заблоковано, зачекайте %u хв", (unsigned)((left + 59) / 60));
         return json_err(req, "429 Too Many Requests", msg);
     }
     if (r != AuthResult::Ok) {
@@ -331,10 +376,12 @@ static esp_err_t h_password(httpd_req_t *req)
     form_get(body, "new", pw, sizeof(pw));
     form_get(body, "repeat", pw2, sizeof(pw2));
     uint32_t left = 0;
-    AuthResult r = auth_check_password(cur, &left);
+    bool just_locked = false;
+    AuthResult r = auth_check_password(cur, &left, &just_locked);
     memset(cur, 0, sizeof(cur));
+    login_fail_alert(req, just_locked);
     if (r == AuthResult::Locked) {
-        return json_err(req, "429 Too Many Requests", "Забагато спроб. Зачекайте хвилину");
+        return json_err(req, "429 Too Many Requests", "Забагато спроб. Зачекайте 5 хв");
     }
     if (r != AuthResult::Ok) {
         return json_err(req, "403 Forbidden", "Поточний пароль невірний");
@@ -624,6 +671,80 @@ static esp_err_t h_clear(httpd_req_t *req)
     return json_ok(req);
 }
 
+// Скидання пароля веб-інтерфейсу: потрібен поточний пароль
+static esp_err_t h_password_reset(httpd_req_t *req)
+{
+    if (!require_auth(req)) {
+        return ESP_OK;
+    }
+    char body[cfg::kHttpMaxBody];
+    char cur[cfg::kPwMaxLen * 3 + 1];
+    if (!read_body(req, body, sizeof(body))) {
+        return ESP_OK;
+    }
+    form_get(body, "current", cur, sizeof(cur));
+    memset(body, 0, sizeof(body));
+    uint32_t left = 0;
+    bool just_locked = false;
+    AuthResult r = auth_check_password(cur, &left, &just_locked);
+    memset(cur, 0, sizeof(cur));
+    login_fail_alert(req, just_locked);
+    if (r == AuthResult::Locked) {
+        return json_err(req, "429 Too Many Requests", "Забагато спроб. Зачекайте 5 хв");
+    }
+    if (r != AuthResult::Ok) {
+        return json_err(req, "403 Forbidden", "Поточний пароль невірний");
+    }
+    if (auth_clear_password() != ESP_OK) {
+        return json_err(req, "500 Internal Server Error", "Не вдалося скинути пароль");
+    }
+    return json_ok(req);
+}
+
+// PIN-код команд Telegram (вкладка «Безпека»)
+static esp_err_t h_pin_get(httpd_req_t *req)
+{
+    if (!require_auth(req)) {
+        return ESP_OK;
+    }
+    return send_json(req, "200 OK", auth_has_pin() ? "{\"pin_set\":true}" : "{\"pin_set\":false}");
+}
+
+static esp_err_t h_pin_post(httpd_req_t *req)
+{
+    if (!require_auth(req)) {
+        return ESP_OK;
+    }
+    char body[cfg::kHttpMaxBody];
+    if (!read_body(req, body, sizeof(body))) {
+        return ESP_OK;
+    }
+    char pin[cfg::kTgPinMaxLen * 3 + 1];
+    form_get(body, "pin", pin, sizeof(pin));
+    memset(body, 0, sizeof(body));
+    if (!auth_pin_valid_format(pin)) {
+        memset(pin, 0, sizeof(pin));
+        return json_err(req, "400 Bad Request", "PIN-код — від 4 до 8 цифр");
+    }
+    esp_err_t err = auth_set_pin(pin);
+    memset(pin, 0, sizeof(pin));
+    if (err != ESP_OK) {
+        return json_err(req, "500 Internal Server Error", "Не вдалося зберегти PIN-код");
+    }
+    return json_ok(req);
+}
+
+static esp_err_t h_pin_reset(httpd_req_t *req)
+{
+    if (!require_auth(req)) {
+        return ESP_OK;
+    }
+    if (auth_clear_pin() != ESP_OK) {
+        return json_err(req, "500 Internal Server Error", "Не вдалося скинути PIN-код");
+    }
+    return json_ok(req);
+}
+
 static void restart_cb(void *) { esp_restart(); }
 
 static esp_err_t h_restart(httpd_req_t *req)
@@ -854,7 +975,7 @@ esp_err_t web_server_start()
     config.max_open_sockets = cfg::kHttpMaxSockets;
     config.lru_purge_enable = true;
     config.stack_size = cfg::kHttpStack;
-    config.max_uri_handlers = 28;
+    config.max_uri_handlers = 32;
     config.uri_match_fn = httpd_uri_match_wildcard;
 
     esp_err_t err = httpd_start(&s_server, &config);
@@ -874,6 +995,7 @@ esp_err_t web_server_start()
         {"/api/login", HTTP_POST, h_login},
         {"/api/logout", HTTP_POST, h_logout},
         {"/api/password", HTTP_POST, h_password},
+        {"/api/password/reset", HTTP_POST, h_password_reset},
         {"/api/status", HTTP_GET, h_status},
         {"/api/telegram", HTTP_GET, h_tg_get},
         {"/api/telegram", HTTP_POST, h_tg_post},
@@ -883,6 +1005,9 @@ esp_err_t web_server_start()
         {"/api/ping", HTTP_GET, h_ping_get},
         {"/api/ping", HTTP_POST, h_ping_post},
         {"/api/ping/test", HTTP_POST, h_ping_test},
+        {"/api/tgpin", HTTP_GET, h_pin_get},
+        {"/api/tgpin", HTTP_POST, h_pin_post},
+        {"/api/tgpin/reset", HTTP_POST, h_pin_reset},
         {"/api/clear_stats", HTTP_POST, h_clear},
         {"/api/restart", HTTP_POST, h_restart},
         {"/api/schedule", HTTP_GET, h_sched_get},

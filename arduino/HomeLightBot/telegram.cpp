@@ -22,6 +22,7 @@
 #include "freertos/task.h"
 
 #include "app_state.h"
+#include "auth.h"
 #include "config.h"
 #include "net_info.h"
 #include "power_monitor.h"
@@ -151,17 +152,29 @@ static int http_call(const char *method_and_query, const char *json_body)
     return status;
 }
 
-// Повертає HTTP-статус sendMessage (200 — успіх) або -1 при мережевій помилці
-static int send_text(const char *chat_id, const char *text)
+// Повертає HTTP-статус sendMessage (200 — успіх) або -1 при мережевій помилці.
+// markup — reply_markup (передається у власність), reply_to — id повідомлення, на яке відповідаємо.
+static int send_text(const char *chat_id, const char *text, cJSON *markup = nullptr, int64_t reply_to = 0)
 {
     cJSON *root = cJSON_CreateObject();
     if (!root) {
+        cJSON_Delete(markup);
         return -1;
     }
     cJSON_AddStringToObject(root, "chat_id", chat_id);
     cJSON_AddStringToObject(root, "text", text);
     cJSON_AddStringToObject(root, "parse_mode", "HTML");
     cJSON_AddTrueToObject(root, "disable_web_page_preview");
+    if (markup) {
+        cJSON_AddItemToObject(root, "reply_markup", markup);
+    }
+    if (reply_to > 0) {
+        cJSON *rp = cJSON_AddObjectToObject(root, "reply_parameters");
+        if (rp) {
+            cJSON_AddNumberToObject(rp, "message_id", static_cast<double>(reply_to));
+            cJSON_AddTrueToObject(rp, "allow_sending_without_reply");
+        }
+    }
     bool ok = cJSON_PrintPreallocated(root, s_tx, sizeof(s_tx), false);
     cJSON_Delete(root);
     if (!ok) {
@@ -541,6 +554,18 @@ static void build_event_text(const TgEvent &ev)
         break;
     }
 
+    case TgEventType::LoginFail: {
+        char when[24];
+        fmt_datetime(ts, when, sizeof(when));
+        append(s_msg, sizeof(s_msg),
+               "🚨 <b>Невдалі спроби входу у веб-інтерфейс</b>\n\n"
+               "🔑 %d невірні спроби входу поспіль. Вхід заблоковано на %u хв.\n"
+               "🌐 IP: %s\n🕐 Час: %s\n\n"
+               "Якщо це були не ви — змініть пароль Wi-Fi роутера і пароль веб-інтерфейсу.",
+               cfg::kMaxLoginFails, (unsigned)(cfg::kLoginLockSec / 60), ev.ip[0] ? ev.ip : "невідомо", when);
+        break;
+    }
+
     case TgEventType::CfLost: {
         char d[48];
         fmt_duration(ev.ntp_elapsed_s, d, sizeof(d));
@@ -559,7 +584,7 @@ static void build_event_text(const TgEvent &ev)
             append(s_msg, sizeof(s_msg), "❗ Причина: %s\n", pi.error);
         }
         append(s_msg, sizeof(s_msg),
-               "\nПлата на зв'язку, але бот Cloudflare цього не бачить: через годину без пінгу він надішле "
+               "\nПлата на зв'язку, але бот Cloudflare цього не бачить: без пінгу бот Cloudflare надішле "
                "сповіщення «Зв'язок з HomeLightBot втрачено» — воно буде хибним. Перевірте адресу і ключ "
                "(вкладка «Налаштування синхронізації» → «Налаштування Cloudflare») і доступ мережі плати до Cloudflare.");
         break;
@@ -674,8 +699,11 @@ static bool send_event(TgEvent &ev)
 // ---------------------------------------------------------------------------
 // Команди
 // ---------------------------------------------------------------------------
-// Віддаленого перезапуску (/restart) немає: перезавантаження — лише у веб-інтерфейсі
-enum class Cmd : uint8_t { None, Question, Help, Info, Status, PowerInfo, Clear, Denied, Unknown };
+// /queue і /reboot — лише власник і лише після PIN-коду
+enum class Cmd : uint8_t {
+    None, Question, Help, Info, Status, PowerInfo, Clear, Denied, Unknown,
+    Queue, Reboot, Cancel, OwnerOnly, Pin, QueuePick,
+};
 
 static char s_bot_name[40];   // username бота (getMe) — щоб у групі не відповідати на /cmd@ІншийБот
 
@@ -683,9 +711,40 @@ struct Incoming {
     Cmd cmd;
     bool from_owner;
     bool in_group;
+    bool sender_owner;
     char chat_id[cfg::kChatIdMaxLen + 1];
     char name[40];
+    int64_t msg_id;
+    char arg[16];      // PIN або вибрана черга
+    char cb_id[48];    // id callback_query (натискання кнопки)
 };
+
+// Команда, що чекає на PIN-код
+enum class PendKind : uint8_t { None, Queue, Reboot };
+struct Pending {
+    PendKind kind;
+    char chat_id[cfg::kChatIdMaxLen + 1];
+    char group[8];
+    int64_t expires_ms;
+};
+static Pending s_pend;
+
+static void copy_str(char *dst, size_t size, const char *src)
+{
+    snprintf(dst, size, "%s", src ? src : "");
+}
+
+// Лише цифри (1–15 символів) — так виглядає відповідь з PIN-кодом
+static bool all_digits(const char *s)
+{
+    size_t n = 0;
+    for (; s[n]; n++) {
+        if (s[n] < '0' || s[n] > '9' || n >= 15) {
+            return false;
+        }
+    }
+    return n > 0;
+}
 
 static void html_escape(const char *in, char *out, size_t size)
 {
@@ -737,6 +796,9 @@ static Cmd parse_cmd(const char *text, bool in_group, bool sender_owner)
     if (!strcmp(cmd, "/status")) return Cmd::Status;
     if (!strcmp(cmd, "/powerinfo")) return Cmd::PowerInfo;
     if (!strcmp(cmd, "/clear_data")) return in_group && !sender_owner ? Cmd::Denied : Cmd::Clear;
+    if (!strcmp(cmd, "/queue")) return sender_owner ? Cmd::Queue : Cmd::OwnerOnly;
+    if (!strcmp(cmd, "/reboot")) return sender_owner ? Cmd::Reboot : Cmd::OwnerOnly;
+    if (!strcmp(cmd, "/cancel")) return sender_owner ? Cmd::Cancel : Cmd::None;
     return in_group ? Cmd::None : Cmd::Unknown;   // у групі чужі команди не коментуємо
 }
 
@@ -778,8 +840,11 @@ static int parse_updates(Incoming *out, int max_out)
         if (cJSON_IsNumber(uid) && static_cast<int64_t>(uid->valuedouble) > s_last_update_id) {
             s_last_update_id = static_cast<int64_t>(uid->valuedouble);
         }
-        const cJSON *msg = cJSON_GetObjectItemCaseSensitive(upd, "message");
-        const cJSON *text = cJSON_GetObjectItemCaseSensitive(msg, "text");
+        // Натискання кнопки: дані в callback_query, повідомлення з кнопками — в callback_query.message
+        const cJSON *cb = cJSON_GetObjectItemCaseSensitive(upd, "callback_query");
+        const cJSON *msg = cJSON_GetObjectItemCaseSensitive(cb ? cb : upd, "message");
+        const cJSON *text = cb ? cJSON_GetObjectItemCaseSensitive(cb, "data")
+                               : cJSON_GetObjectItemCaseSensitive(msg, "text");
         const cJSON *chat = cJSON_GetObjectItemCaseSensitive(msg, "chat");
         const cJSON *cid = cJSON_GetObjectItemCaseSensitive(chat, "id");
         if (!cJSON_IsString(text) || !cJSON_IsNumber(cid) || count >= max_out) {
@@ -792,18 +857,40 @@ static int parse_updates(Incoming *out, int max_out)
             ESP_LOGW(TAG, "Повідомлення з невідомого чату %lld проігноровано", chat_id);
             continue;
         }
-        const cJSON *from = cJSON_GetObjectItemCaseSensitive(msg, "from");
+        const cJSON *from = cJSON_GetObjectItemCaseSensitive(cb ? cb : msg, "from");
         const cJSON *fid = cJSON_GetObjectItemCaseSensitive(from, "id");
         bool sender_owner = cJSON_IsNumber(fid) && static_cast<long long>(fid->valuedouble) == owner;
-        Cmd cmd = parse_cmd(text->valuestring, from_group, sender_owner);
+        char chat_str[cfg::kChatIdMaxLen + 1];
+        snprintf(chat_str, sizeof(chat_str), "%lld", chat_id);
+        const char *t = text->valuestring;
+        Cmd cmd;
+        if (cb) {
+            cmd = Cmd::QueuePick;   // дані кнопки: "q:6.2" або "q:x" (скасувати)
+        } else if (s_pend.kind != PendKind::None && sender_owner && all_digits(t) &&
+                   !strcmp(s_pend.chat_id, chat_str)) {
+            cmd = Cmd::Pin;         // відповідь на запит PIN-коду
+        } else {
+            cmd = parse_cmd(t, from_group, sender_owner);
+        }
         if (cmd == Cmd::None) {
             continue;
         }
         Incoming &in = out[count++];
+        memset(&in, 0, sizeof(in));
         in.cmd = cmd;
         in.from_owner = from_owner;
         in.in_group = from_group;
-        snprintf(in.chat_id, sizeof(in.chat_id), "%lld", chat_id);
+        in.sender_owner = sender_owner;
+        copy_str(in.chat_id, sizeof(in.chat_id), chat_str);
+        const cJSON *mid = cJSON_GetObjectItemCaseSensitive(msg, "message_id");
+        in.msg_id = cJSON_IsNumber(mid) ? static_cast<int64_t>(mid->valuedouble) : 0;
+        if (cmd == Cmd::Pin || cmd == Cmd::QueuePick) {
+            copy_str(in.arg, sizeof(in.arg), t);
+        }
+        const cJSON *cbid = cJSON_GetObjectItemCaseSensitive(cb, "id");
+        if (cJSON_IsString(cbid)) {
+            copy_str(in.cb_id, sizeof(in.cb_id), cbid->valuestring);
+        }
         const cJSON *fname = cJSON_GetObjectItemCaseSensitive(from, "first_name");
         html_escape(cJSON_IsString(fname) ? fname->valuestring : "", in.name, sizeof(in.name));
         ESP_LOGI(TAG, "Команда %d з чату %s", static_cast<int>(cmd), in.chat_id);
@@ -912,10 +999,240 @@ static void build_powerinfo_reply()
     }
 }
 
+// ---------------------------------------------------------------------------
+// /queue і /reboot з PIN-кодом
+
+// Простий POST з JSON-тілом (deleteMessage, answerCallbackQuery): помилки не критичні
+static void post_json(const char *method, cJSON *root)
+{
+    if (!root) {
+        return;
+    }
+    bool ok = cJSON_PrintPreallocated(root, s_tx, sizeof(s_tx), false);
+    cJSON_Delete(root);
+    if (ok) {
+        int st = http_call(method, s_tx);
+        if (st != 200) {
+            ESP_LOGW(TAG, "%s -> HTTP %d", method, st);
+        }
+    }
+}
+
+static void answer_callback(const char *cb_id, const char *text, bool alert)
+{
+    cJSON *r = cJSON_CreateObject();
+    if (r) {
+        cJSON_AddStringToObject(r, "callback_query_id", cb_id);
+        if (text) {
+            cJSON_AddStringToObject(r, "text", text);
+            cJSON_AddBoolToObject(r, "show_alert", alert);
+        }
+    }
+    post_json("answerCallbackQuery", r);
+}
+
+// Видаляємо повідомлення з PIN-кодом, щоб він не лишався в чаті (у групі — якщо бот адміністратор)
+static void delete_message(const char *chat_id, int64_t msg_id)
+{
+    cJSON *r = cJSON_CreateObject();
+    if (r) {
+        cJSON_AddStringToObject(r, "chat_id", chat_id);
+        cJSON_AddNumberToObject(r, "message_id", static_cast<double>(msg_id));
+    }
+    post_json("deleteMessage", r);
+}
+
+// Кнопки черг 1.1 … 6.2 (поточна позначена ✅) і «Скасувати»
+static cJSON *queue_keyboard(const char *cur)
+{
+    cJSON *m = cJSON_CreateObject();
+    cJSON *rows = cJSON_AddArrayToObject(m, "inline_keyboard");
+    cJSON *row = nullptr;
+    for (int a = 1; a <= 6; a++) {
+        for (int b = 1; b <= 2; b++) {
+            if ((a * 2 + b - 3) % 4 == 0) {
+                row = cJSON_CreateArray();
+                cJSON_AddItemToArray(rows, row);
+            }
+            char g[8];
+            char label[16];
+            char data[8];
+            snprintf(g, sizeof(g), "%d.%d", a, b);
+            snprintf(label, sizeof(label), "%s%s", strcmp(g, cur) ? "" : "✅ ", g);
+            snprintf(data, sizeof(data), "q:%s", g);
+            cJSON *btn = cJSON_CreateObject();
+            cJSON_AddStringToObject(btn, "text", label);
+            cJSON_AddStringToObject(btn, "callback_data", data);
+            cJSON_AddItemToArray(row, btn);
+        }
+    }
+    row = cJSON_CreateArray();
+    cJSON *btn = cJSON_CreateObject();
+    cJSON_AddStringToObject(btn, "text", "Скасувати");
+    cJSON_AddStringToObject(btn, "callback_data", "q:x");
+    cJSON_AddItemToArray(row, btn);
+    cJSON_AddItemToArray(rows, row);
+    return m;
+}
+
+// Що не виконано — для повідомлень «…, причина: …»
+static const char *pend_fail_text(PendKind k)
+{
+    return k == PendKind::Reboot ? "Плата не перезавантажена" : "Черга не змінена";
+}
+
+// Чи можна зараз просити PIN; якщо ні — текст відповіді вже в s_msg
+static bool pin_ready(PendKind kind)
+{
+    uint32_t left = 0;
+    if (!auth_has_pin()) {
+        snprintf(s_msg, sizeof(s_msg),
+                 "❌ %s, причина: PIN-код не задано.\n\nЗадайте його у веб-інтерфейсі: "
+                 "вкладка «Безпека» → «PIN-код для Telegram».",
+                 pend_fail_text(kind));
+        return false;
+    }
+    if (auth_pin_locked(&left)) {
+        snprintf(s_msg, sizeof(s_msg), "❌ %s, причина: забагато невірних PIN-кодів. Спробуйте через %u хв.",
+                 pend_fail_text(kind), (unsigned)((left + 59) / 60));
+        return false;
+    }
+    return true;
+}
+
+// Запит PIN-коду: force_reply, щоб відповідь дійшла до бота і в групі з режимом приватності
+static void ask_pin(const Incoming &in, PendKind kind, const char *group, const char *what)
+{
+    s_pend.kind = kind;
+    copy_str(s_pend.chat_id, sizeof(s_pend.chat_id), in.chat_id);
+    copy_str(s_pend.group, sizeof(s_pend.group), group);
+    s_pend.expires_ms = mono_ms() + static_cast<int64_t>(cfg::kTgPinTtlSec) * 1000;
+    snprintf(s_msg, sizeof(s_msg),
+             "🔐 %s\n\nВведіть PIN-код у відповідь на це повідомлення (протягом %u хв). Скасувати — /cancel",
+             what, (unsigned)(cfg::kTgPinTtlSec / 60));
+    cJSON *m = cJSON_CreateObject();
+    if (m) {
+        cJSON_AddTrueToObject(m, "force_reply");
+        cJSON_AddStringToObject(m, "input_field_placeholder", "PIN-код");
+        cJSON_AddBoolToObject(m, "selective", in.cb_id[0] == '\0');   // у групі — лише автору команди
+    }
+    send_text(in.chat_id, s_msg, m, in.cb_id[0] ? 0 : in.msg_id);
+}
+
+static void handle_queue_pick(const Incoming &in)
+{
+    if (!in.sender_owner) {
+        answer_callback(in.cb_id, "🔒 Змінити чергу може лише власник", true);
+        return;
+    }
+    const char *g = in.arg + 2;   // після "q:"
+    if (strncmp(in.arg, "q:", 2) != 0 || !strcmp(g, "x")) {
+        s_pend.kind = PendKind::None;
+        answer_callback(in.cb_id, "Скасовано", false);
+        return;
+    }
+    if (!schedule_group_valid(g)) {
+        answer_callback(in.cb_id, nullptr, false);
+        return;
+    }
+    SchedInfo si;
+    schedule_get_info(&si);
+    if (!strcmp(si.group, g)) {
+        answer_callback(in.cb_id, "Це вже поточна черга", false);
+        return;
+    }
+    answer_callback(in.cb_id, nullptr, false);
+    if (!pin_ready(PendKind::Queue)) {
+        send_text(in.chat_id, s_msg);
+        return;
+    }
+    char what[96];
+    snprintf(what, sizeof(what), "Зміна черги: %s → <b>%s</b>", si.group[0] ? si.group : "—", g);
+    ask_pin(in, PendKind::Queue, g, what);
+}
+
+static void handle_pin(const Incoming &in)
+{
+    delete_message(in.chat_id, in.msg_id);
+    Pending p = s_pend;
+    if (mono_ms() > p.expires_ms) {
+        s_pend.kind = PendKind::None;
+        snprintf(s_msg, sizeof(s_msg), "⌛ %s, причина: час на введення PIN-коду вийшов. Повторіть команду.",
+                 pend_fail_text(p.kind));
+        send_text(in.chat_id, s_msg);
+        return;
+    }
+    int left = 0;
+    uint32_t lock_s = 0;
+    AuthResult r = auth_check_pin(in.arg, &left, &lock_s);
+    if (r == AuthResult::Wrong) {
+        snprintf(s_msg, sizeof(s_msg), "❌ Невірний PIN-код. Залишилось спроб: %d. Скасувати — /cancel", left);
+        send_text(in.chat_id, s_msg);
+        return;
+    }
+    s_pend.kind = PendKind::None;
+    if (r == AuthResult::Locked) {
+        snprintf(s_msg, sizeof(s_msg),
+                 "🔒 %s, причина: забагато невірних PIN-кодів — команди заблоковано на %u хв.",
+                 pend_fail_text(p.kind), (unsigned)((lock_s + 59) / 60));
+        send_text(in.chat_id, s_msg);
+        return;
+    }
+    if (p.kind == PendKind::Reboot) {
+        ESP_LOGW(TAG, "Перезавантаження з Telegram");
+        send_text(in.chat_id, "🔄 Перезавантажую плату… Після запуску власник отримає повідомлення «HomeLightBot активовано».");
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        esp_restart();
+    }
+    SchedInfo si;
+    schedule_get_info(&si);
+    char old[8];
+    copy_str(old, sizeof(old), si.group);
+    if (schedule_set_group(p.group) != ESP_OK) {
+        send_text(in.chat_id, "⚠️ Черга не змінена, причина: не вдалося зберегти в пам'ять плати.");
+        return;
+    }
+    snprintf(s_msg, sizeof(s_msg),
+             "✅ Чергу змінено: %s → <b>%s</b>\n\nГрафік нової черги завантажиться за кілька секунд — /powerinfo",
+             old[0] ? old : "—", p.group);
+    send_text(in.chat_id, s_msg);
+}
+
 static void handle_incoming(const Incoming &in)
 {
     s_msg[0] = '\0';
     switch (in.cmd) {
+    case Cmd::QueuePick:
+        handle_queue_pick(in);
+        return;
+    case Cmd::Pin:
+        handle_pin(in);
+        return;
+    case Cmd::Queue: {
+        SchedInfo si;
+        schedule_get_info(&si);
+        snprintf(s_msg, sizeof(s_msg), "🗓 Поточна черга: <b>%s</b>\n\nОберіть нову чергу:",
+                 si.group[0] ? si.group : "не задана");
+        send_text(in.chat_id, s_msg, queue_keyboard(si.group));
+        return;
+    }
+    case Cmd::Reboot:
+        if (pin_ready(PendKind::Reboot)) {
+            ask_pin(in, PendKind::Reboot, "", "Перезавантаження плати");
+            return;
+        }
+        break;
+    case Cmd::Cancel:
+        if (s_pend.kind != PendKind::None) {
+            snprintf(s_msg, sizeof(s_msg), "%s, причина: скасовано власником.", pend_fail_text(s_pend.kind));
+        } else {
+            snprintf(s_msg, sizeof(s_msg), "Немає команди, що чекає PIN-код");
+        }
+        s_pend.kind = PendKind::None;
+        break;
+    case Cmd::OwnerOnly:
+        snprintf(s_msg, sizeof(s_msg), "🔒 Ця команда лише для власника");
+        break;
     case Cmd::Question:
         build_question_reply();
         break;
@@ -926,7 +1243,9 @@ static void handle_incoming(const Incoming &in)
                  "/info - Про бота\n"
                  "/status - Стан системи\n"
                  "/powerinfo - Електромережа, статистика і графік відключень\n"
-                 "/clear_data - Очистити статистику%s\n\n"
+                 "/clear_data - Очистити статистику%s\n"
+                 "/queue - Змінити чергу відключень (власник, PIN-код)\n"
+                 "/reboot - Перезавантажити плату (власник, PIN-код)\n\n"
                  "💡 Напишіть «Світло?» — бот відповість, чи є світло зараз",
                  in.name, in.in_group ? " (лише власник)" : "");
         break;
@@ -939,7 +1258,8 @@ static void handle_incoming(const Incoming &in)
                  " • Рахує час без електрики і зберігає статистику\n"
                  " • Працює від акумулятора\n"
                  " • Веб-інтерфейс з налаштуваннями і перевіркою зв'язку\n"
-                 " • Відповідає на «Світло?» і команди — в особистому чаті та в групі\n\n"
+                 " • Відповідає на «Світло?» і команди — в особистому чаті та в групі\n"
+                 " • Зміна черги і перезавантаження з Telegram — з PIN-кодом\n\n"
                  "🗓 Графік відключень ДТЕК:\n"
                  " • Відключення <b>за графіком</b> чи <b>не за графіком</b>\n"
                  " • Світло з'явилося за графіком, раніше чи із запізненням\n"
@@ -953,6 +1273,7 @@ static void handle_incoming(const Incoming &in)
                  " • Тиждень без синхронізації часу\n"
                  " • Тиждень без оновлення графіка ДТЕК\n"
                  " • Немає зв'язку з Cloudflare\n"
+                 " • Невдалі спроби входу у веб-інтерфейс\n"
                  " • Проблеми з пам'яттю\n\n"
                  "ℹ️ /help — список команд",
                  cfg::kFwVersion);
@@ -1002,9 +1323,9 @@ static void skip_old_updates()
 
 static void poll_commands()
 {
-    char q[128];
+    char q[160];
     snprintf(q, sizeof(q),
-             "getUpdates?offset=%" PRId64 "&timeout=0&limit=%d&allowed_updates=%%5B%%22message%%22%%5D",
+             "getUpdates?offset=%" PRId64 "&timeout=0&limit=%d&allowed_updates=%%5B%%22message%%22%%2C%%22callback_query%%22%%5D",
              s_last_update_id + 1, cfg::kTgUpdatesLimit);
     int status = http_call(q, nullptr);
     if (status != 200) {
@@ -1013,7 +1334,7 @@ static void poll_commands()
         }
         return;
     }
-    Incoming in[cfg::kTgUpdatesLimit];
+    static Incoming in[cfg::kTgUpdatesLimit];   // не на стеку: лише задача telegram
     int n = parse_updates(in, cfg::kTgUpdatesLimit);
     for (int i = 0; i < n; i++) {
         handle_incoming(in[i]);
