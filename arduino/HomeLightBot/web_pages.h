@@ -37,6 +37,7 @@ input:focus,select:focus{border-color:#5ea8ff;background:#141b24;box-shadow:0 0 
 .warnbox{background:#2a2412;color:#f1e6c2;border-left:4px solid #FFD700;padding:10px 12px;font-size:13px;line-height:1.5;border-radius:6px;margin-top:10px}
 #st>.warnbox{margin:0 0 16px}
 .hidden{display:none}
+.bt2:not(.hidden){display:flex;gap:10px}
 .nethead{display:flex;justify-content:space-between;align-items:center;margin:14px 0 6px}
 .nethead label{margin:0}
 .mini{background:#243142;color:#cfe3ff;border:none;border-radius:6px;padding:7px 12px;font-size:13px;font-weight:600;cursor:pointer}
@@ -67,6 +68,7 @@ input:focus,select:focus{border-color:#5ea8ff;background:#141b24;box-shadow:0 0 
 <button data-t="tg">Налаштування синхронізації</button>
 <button data-t="wf">Wi-Fi</button>
 <button data-t="sec">Безпека</button>
+<button data-t="upd">Оновлення</button>
 </nav>
 </div>
 <div class="content">
@@ -147,6 +149,21 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 </div>
 <div class="card">
 <h3>Графік відключень ДТЕК</h3>
+<div class="warnbox hidden" id="emerg"></div>
+<div class="row"><span>Розташування</span><span id="sreg">—</span></div>
+<label for="sregsel">Місце розташування</label>
+<select id="sregsel"><option value="kyiv-region">Київська область</option><option value="kyiv">Київ</option></select>
+<button class="btn sec" id="sregbtn">Змінити розташування</button>
+<div id="sdwrap" class="hidden">
+<div class="row"><span>Район</span><span id="sdist">—</span></div>
+<label for="sdsel">Район області</label>
+<select id="sdsel"><option value="0">Не вибрано (вся область)</option><option value="1">Білоцерківський</option><option value="2">Бориспільський</option><option value="3">Броварський</option><option value="4">Бучанський</option><option value="5">Вишгородський</option><option value="6">Обухівський</option><option value="7">Фастівський</option></select>
+<button class="btn sec" id="sdbtn">Змінити район</button>
+<p class="muted">ДТЕК часто вводить екстрені відключення лише в частині районів. З вибраним районом бот сповіщає про
+пости каналу ДТЕК, що стосуються його або всієї області.</p>
+</div>
+<div id="sgwrap">
+<div class="row"><span>Канал ДТЕК перевірено</span><span id="schan">—</span></div>
 <div class="row"><span>Черга</span><span id="sg">—</span></div>
 <div class="row"><span>Сьогодні</span><span id="stoday">—</span></div>
 <div class="row"><span>Завтра</span><span id="stom">—</span></div>
@@ -156,9 +173,13 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 <select id="sgsel"></select>
 <button class="btn sec" id="sgbtn">Змінити чергу</button>
 <button class="btn sec" id="sgchk">Перевірити зв'язок зараз</button>
+<button class="btn sec" id="soff">Вимкнути синхронізацію</button>
+</div>
 <div class="msg" id="sgm"></div>
-<p class="muted">Свою чергу можна дізнатися на сайті ДТЕК за адресою. Графік береться з відкритого дзеркала
-outage-data-ua і оновлюється кожні 30 хв. Після зміни черги старий графік видаляється, новий завантажується одразу.</p>
+<p class="muted">Свою чергу можна дізнатися на сайті ДТЕК за адресою (у Києві — черги 1.1…60.1, в області — 1.1…6.2).
+Графік береться з відкритого дзеркала outage-data-ua і оновлюється кожні 30 хв. Після зміни черги чи розташування
+старий графік видаляється, новий завантажується одразу. Синхронізація необов'язкова: без неї плата так само
+повідомляє про зникнення й появу світла, лише без оцінок «за графіком», попереджень і графіка в повідомленнях.</p>
 </div>
 </section>
 
@@ -234,6 +255,40 @@ outage-data-ua і оновлюється кожні 30 хв. Після змін
 <div class="card" id="logoutc"><button class="btn sec" id="logout">Вийти</button></div>
 </section>
 
+<section id="upd" class="hidden">
+<div class="card">
+<h3>Прошивка</h3>
+<div class="row"><span>Поточна</span><b id="ocur">—</b></div>
+<div id="osch" class="warnbox hidden"></div>
+<div id="oschb" class="bt2 hidden">
+<button class="btn" id="onow" type="button">Оновити зараз</button>
+<button class="btn sec" id="ocan" type="button">Скасувати</button>
+</div>
+<div id="ouns" class="warnbox hidden">Поточна схема розділів пам'яті не має місця для оновлення через мережу.
+Один раз прошийте плату через USB зі схемою «Minimal SPIFFS (1.9MB APP with OTA)» — далі оновлення працюватимуть
+віддалено.</div>
+</div>
+<div id="opw" class="warnbox hidden">Оновлення прошивки працює лише із заданим паролем веб-інтерфейсу — інакше
+залити прошивку міг би будь-хто у вашій мережі. Задайте пароль у вкладці «Безпека».</div>
+<div class="card" id="oupc">
+<h3>Завантажити нову прошивку</h3>
+<form id="of">
+<label>Файл прошивки (.bin)</label>
+<input type="file" id="ofile" accept=".bin" required>
+<label>Коли оновити</label>
+<select id="owhen"><option value="now">Зараз</option><option value="at">Запланувати на час…</option></select>
+<input type="datetime-local" id="oat" class="hidden">
+<button class="btn" id="obtn">Завантажити й оновити</button>
+</form>
+<progress id="oprog" class="hidden" max="100" value="0" style="width:100%;margin-top:10px"></progress>
+<div class="msg" id="om"></div>
+<p class="muted">Перед оновленням бот ставиться на паузу й надсилає сповіщення власнику та в групу, після
+перезапуску — повідомляє, що оновлення пройшло успішно, і знімає паузу. Файл — <code>HomeLightBot.ino.bin</code>
+з теки збірки Arduino IDE (Скетч → Експортувати скомпільований бінарний файл). Якщо нова прошивка не запуститься,
+плата повернеться до попередньої.</p>
+</div>
+</section>
+
 </div>
 <div class="dlg hidden" id="dlg" role="dialog" aria-modal="true"><div class="dlgbox">
 <div id="dlgt"></div>
@@ -261,21 +316,48 @@ document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
  if(b.dataset.t==='tg'){loadTg();loadPing();}
  if(b.dataset.t==='wf'){loadWifi();if(!scanned)scan();}
  if(b.dataset.t==='sec')loadPin();
+ if(b.dataset.t==='upd')loadOta();
 });
 const tgRes=['','надсилається…','тестове повідомлення доставлено ✅','не вдалося надіслати ❌'];
 let lastTest=0;
 let hasPw=true;
 let curGroup='';
-for(let a=1;a<=6;a++)for(let b=1;b<=2;b++){const o=document.createElement('option');o.value=o.textContent=a+'.'+b;$('sgsel').appendChild(o);}
+let curRegion=null;
+let curDist=null;
+// Черги розташування: Київ — 1.1…60.1, область — 1.1…6.2
+function fillGroups(reg){const s=$('sgsel');s.innerHTML='';const kyiv=reg==='kyiv';
+ for(let a=1;a<=(kyiv?60:6);a++)for(let b=1;b<=(kyiv?1:2);b++){const o=document.createElement('option');o.value=o.textContent=a+'.'+b;s.appendChild(o);}}
 async function loadSched(){
  try{const g=await api('/api/schedule');
+  if(g.region!==curRegion){curRegion=g.region;fillGroups(g.region||'kyiv-region');curGroup=null;
+   if(g.region)$('sregsel').value=g.region;}
+  const on=!!g.region;set('sreg',on?(g.region==='kyiv'?'Київ':'Київська область'):'синхронізацію вимкнено');
+  $('sgwrap').classList.toggle('hidden',!on);$('sregbtn').textContent=on?'Змінити розташування':'Увімкнути синхронізацію';
   if(g.group!==curGroup){curGroup=g.group;if(g.group)$('sgsel').value=g.group;}
   set('sg',g.group||'не задана');
+  $('sdwrap').classList.toggle('hidden',g.region!=='kyiv-region');
+  if(g.district!==curDist){curDist=g.district;$('sdsel').value=g.district;}
+  set('sdist',$('sdsel').options[g.district].text);set('schan',g.chan||'ще не прочитано');
   const st={loading:'завантажується…',error:'помилка: '+g.err,nogroup:'—'}[g.state];
   set('stoday',g.today||st||'немає даних');set('stom',g.tomorrow||st||'немає даних');
+  const en=['','аварійні','екстрені','аварійні та екстрені'][g.emerg&3];
+  set('emerg',en?('🚨 ДТЕК оголосив '+en+' відключення — графік зараз може не діяти'):'');$('emerg').classList.toggle('hidden',!en);
   set('ssrc',g.src||'—');set('sfetch',g.fetched?(g.fetched+(g.state==='error'?' (останнє оновлення не вдалося)':'')):(st||'—'));
  }catch(e){}
 }
+$('sregbtn').onclick=async()=>{const r=$('sregsel').value,nm=r==='kyiv'?'Київ':'Київська область';
+ if(r===curRegion){msg('sgm','Розташування «'+nm+'» вже вибрано',true);return;}
+ if(!await ask((curRegion?'Змінити розташування на «'+nm+'»?':'Увімкнути синхронізацію з графіками ДТЕК («'+nm+'»)?')+'\nПоточний графік буде видалено, новий завантажиться з дзеркала. Перевірте чергу після завантаження.'))return;
+ try{const j=await api('/api/schedule',{region:r});
+  msg('sgm',j.ok?'Розташування: '+nm+', графік завантажується…':j.error,j.ok);loadSched();}catch(x){}};
+$('sdbtn').onclick=async()=>{const s=$('sdsel'),d=+s.value,nm=s.options[d].text;
+ if(d===curDist){msg('sgm','Район «'+nm+'» уже вибрано',true);return;}
+ try{const j=await api('/api/schedule',{district:d});
+  msg('sgm',j.ok?'Район: '+nm:j.error,j.ok);loadSched();}catch(x){}};
+$('soff').onclick=async()=>{
+ if(!await ask('Вимкнути синхронізацію з графіками ДТЕК?\nСповіщення про зникнення й появу світла працюватимуть як і раніше, але без оцінок «за графіком», попереджень і графіка.'))return;
+ try{const j=await api('/api/schedule',{region:'off'});
+  msg('sgm',j.ok?'Синхронізацію з графіками ДТЕК вимкнено':j.error,j.ok);loadSched();}catch(x){}};
 $('sgbtn').onclick=async()=>{const g=$('sgsel').value;
  if(g===curGroup){msg('sgm','Черга '+g+' вже вибрана',true);return;}
  if(!await ask('Змінити чергу '+(curGroup||'—')+' → '+g+'?\nПоточний графік буде видалено, новий завантажиться з дзеркала.'))return;
@@ -374,6 +456,47 @@ $('tgchk').onclick=async()=>{try{const j=await api('/api/telegram/check',{});
 $('test').onclick=async()=>{try{const j=await api('/api/telegram/test',{});
  msg('tgm',j.ok?tgRes[1]:j.error,j.ok);}catch(x){}};
 // PIN-код команд Telegram
+// Оновлення прошивки
+let otaMax=0,otaWait=null;
+async function loadOta(){try{const o=await api('/api/ota');otaMax=o.max;
+ set('ocur',o.running);
+ $('ouns').classList.toggle('hidden',o.supported);$('oupc').classList.toggle('hidden',!o.supported||!o.pw);
+ $('opw').classList.toggle('hidden',!o.supported||o.pw);$('onow').classList.toggle('hidden',!o.pw);
+ const s=o.sched>0;$('osch').classList.toggle('hidden',!s);$('oschb').classList.toggle('hidden',!s);
+ if(s)set('osch','🗓 Заплановано оновлення до '+o.staged+' на '+o.sched_txt+'. Перед оновленням бот стане на паузу.');
+ const d=new Date(Date.now()+3600e3);d.setMinutes(0,0,0);
+ if(!$('oat').value)$('oat').value=new Date(d-d.getTimezoneOffset()*6e4).toISOString().slice(0,16);
+}catch(e){}}
+$('owhen').onchange=()=>$('oat').classList.toggle('hidden',$('owhen').value!=='at');
+// Після перезапуску чекаємо, поки плата знову відповість
+function otaReboot(){let n=0;msg('om','Плата оновлюється й перезапускається… (1–2 хв)',true);
+ clearInterval(otaWait);otaWait=setInterval(async()=>{n++;
+  try{const r=await fetch('/api/ota');
+   if(r.status===401&&n>3){clearInterval(otaWait);location.reload();return;}   // сесії скидаються після перезапуску
+   if(r.ok&&n>3){clearInterval(otaWait);const o=await r.json();
+   msg('om','Готово ✅ Працює прошивка '+o.running,true);loadOta();}}catch(x){}
+  if(n>60){clearInterval(otaWait);msg('om','Плата не відповідає — перевірте її живлення і Wi-Fi',false);}},5000);}
+$('of').onsubmit=async e=>{e.preventDefault();const f=$('ofile').files[0];if(!f)return;
+ if(f.size>otaMax){msg('om','Файл завеликий: '+f.size+' Б, максимум '+otaMax+' Б',false);return;}
+ let when=0;
+ if($('owhen').value==='at'){when=Math.floor(new Date($('oat').value).getTime()/1000);
+  if(!(when>Date.now()/1000+60)){msg('om','Оберіть час щонайменше на 1 хв пізніше від зараз',false);return;}}
+ if(!await ask(when?('Запланувати оновлення на '+new Date(when*1000).toLocaleString('uk-UA')+'?\nФайл: '+f.name):
+  ('Оновити прошивку зараз?\nФайл: '+f.name+'\nБот стане на паузу, плата перезапуститься.')))return;
+ const x=new XMLHttpRequest();x.open('POST','/api/ota/upload');x.setRequestHeader('X-LW','1');x.setRequestHeader('X-When',String(when));
+ $('obtn').disabled=true;$('oprog').classList.remove('hidden');$('oprog').value=0;msg('om','Завантаження…',true);
+ x.upload.onprogress=ev=>{if(ev.lengthComputable)$('oprog').value=Math.round(ev.loaded*100/ev.total);};
+ x.onload=()=>{$('obtn').disabled=false;$('oprog').classList.add('hidden');let j={};try{j=JSON.parse(x.responseText);}catch(q){}
+  if(x.status===401){location.reload();return;}
+  if(!j.ok){msg('om',j.error||('Помилка '+x.status),false);return;}
+  $('of').reset();$('oat').classList.add('hidden');
+  if(when){msg('om','Прошивку завантажено, оновлення заплановано ✅',true);loadOta();}else otaReboot();};
+ x.onerror=()=>{$('obtn').disabled=false;$('oprog').classList.add('hidden');msg('om','Зв\'язок обірвався під час завантаження',false);};
+ x.send(f);};
+$('onow').onclick=async()=>{if(!await ask('Оновити прошивку зараз?\nБот стане на паузу, плата перезапуститься.'))return;
+ try{const j=await api('/api/ota/now',{});if(j.ok)otaReboot();else msg('om',j.error,false);}catch(x){}};
+$('ocan').onclick=async()=>{if(!await ask('Скасувати заплановане оновлення?'))return;
+ try{const j=await api('/api/ota/cancel',{});if(j.ok){msg('om','Оновлення скасовано',true);loadOta();}else msg('om',j.error,false);}catch(x){}};
 async function loadPin(){try{const p=await api('/api/tgpin');
  set('pinst',p.pin_set?'задано ✅':'не задано — /queue і /reboot вимкнені');$('pinrst').classList.toggle('hidden',!p.pin_set);}catch(e){}}
 $('pinf').onsubmit=async e=>{e.preventDefault();

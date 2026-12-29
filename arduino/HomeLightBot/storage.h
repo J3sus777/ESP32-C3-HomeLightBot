@@ -44,6 +44,9 @@ esp_err_t storage_save_pin(const uint8_t hash[kPwHashLen], const uint8_t salt[kP
 esp_err_t storage_clear_pin();
 
 // Графік відключень: черга ("6.1") і збережений графік (blob модуля schedule)
+// Розташування для графіка: "kyiv", "kyiv-region" або "off" (синхронізацію вимкнено)
+esp_err_t storage_load_sched_region(char *buf, size_t size);
+esp_err_t storage_save_sched_region(const char *region);
 esp_err_t storage_load_sched_group(char *buf, size_t size);
 esp_err_t storage_save_sched_group(const char *group);
 esp_err_t storage_load_sched_cache(void *buf, size_t size);   // помилка, якщо розмір не збігається
@@ -71,6 +74,24 @@ esp_err_t storage_save_ntp_ok(int64_t ts);
 // Останнє успішне завантаження графіка (Unix-час, 0 — невідомо)
 esp_err_t storage_load_sched_ok(int64_t *ts);
 esp_err_t storage_save_sched_ok(int64_t ts);
+// Аварійні / екстрені відключення (біти kSchedEmerg*) — без повторних сповіщень після перезапуску
+// Пауза бота (/pause): до якого Unix-часу; 0 — немає, INT64_MAX — до /resume
+esp_err_t storage_load_pause(int64_t *until);
+esp_err_t storage_save_pause(int64_t until);
+// Загальні значення за ключем (ключ до 15 символів)
+esp_err_t storage_get_i64(const char *key, int64_t *v);
+esp_err_t storage_set_i64(const char *key, int64_t v);
+esp_err_t storage_get_str(const char *key, char *buf, size_t size);
+esp_err_t storage_set_str(const char *key, const char *v);
+esp_err_t storage_erase(const char *key);
+esp_err_t storage_load_emerg(uint8_t *flags);
+esp_err_t storage_save_emerg(uint8_t flags);
+// Останній пост каналу ДТЕК, про який уже сповістили
+esp_err_t storage_load_emerg_post(uint32_t *id);
+esp_err_t storage_save_emerg_post(uint32_t id);
+// Район Київської області: 1…7, 0 — не вибрано
+esp_err_t storage_load_sched_district(uint8_t *n);
+esp_err_t storage_save_sched_district(uint8_t n);
 
 // Бот Cloudflare: адреса Worker'а і ключ пінгу (порожня адреса — пінг вимкнено)
 esp_err_t storage_load_ping(char *url, size_t url_size, char *key, size_t key_size);

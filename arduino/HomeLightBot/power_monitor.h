@@ -6,7 +6,7 @@
 struct PowerState;
 
 bool power_monitor_init();          // АЦП + початковий стабільний стан (до старту Wi-Fi)
-void power_monitor_start();         // стартова логіка v1.6 + задача power_task
+void power_monitor_start();         // стан при запуску + задача power_task
 void power_monitor_request_clear(); // очистити статистику (виконується в power_task)
 
 void log_heap(const char *where);

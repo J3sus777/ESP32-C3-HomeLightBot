@@ -7,6 +7,14 @@
 #include "esp_err.h"
 
 constexpr size_t kSchedGroupLen = 8;   // "6.1" + запас
+constexpr size_t kSchedAttentionLen = 400;   // банер ДТЕК (UTF-8)
+constexpr size_t kSchedRegionLen = 16;       // "kyiv-region"
+// Біти: ДТЕК оголосив (банер або Telegram-канал) аварійні / екстрені відключення
+constexpr uint8_t kSchedEmergAvar = 1;
+constexpr uint8_t kSchedEmergExtra = 2;
+// Уточнення для сповіщень (разом із видом у TgEvent::sched_flags)
+constexpr uint8_t kSchedEmergOngoing = 0x40;   // тривають: новий пост ДТЕК про район користувача
+constexpr uint8_t kSchedEmergExpired = 0x80;   // скасування не було, але ДТЕК давно не підтверджував
 
 enum class SchedKind : uint8_t {
     NoGroup,     // черга не задана — рядок у сповіщення не додаємо
@@ -28,6 +36,7 @@ enum class SchedState : uint8_t { NoGroup, Loading, Ok, Error };
 
 struct SchedInfo {
     SchedState state;
+    char region[kSchedRegionLen];   // "" — синхронізацію з графіками вимкнено
     char group[kSchedGroupLen];
     int64_t fetched_ts;     // коли графік востаннє завантажено (0 — ще ні)
     char src_update[20];    // коли ДТЕК оновив графік (за даними дзеркала)
@@ -43,7 +52,16 @@ void schedule_init();    // черга і збережений графік з N
 void schedule_start();   // задача завантаження графіка (також перевірки раз на 10 с і пінг Cloudflare)
 void schedule_wake();    // розбудити задачу зараз (без примусового оновлення графіка)
 
-bool schedule_group_valid(const char *group);   // "1.1" … "6.2"
+// Розташування: "kyiv" / "kyiv-region"; "" або "off" — вимкнути синхронізацію
+bool schedule_region_valid(const char *region);
+const char *schedule_region_name(const char *region);   // "Київ" / "Київська область"
+esp_err_t schedule_set_region(const char *region);
+// Район Київської області для постів каналу ДТЕК: 1…7 (dtek_district_name), 0 — не вибрано
+uint8_t schedule_district();
+esp_err_t schedule_set_district(int n);
+// Найбільший номер черги в розташуванні (6 або 60) і чи є підчерга .2
+int schedule_group_max(const char *region);
+bool schedule_group_valid(const char *group);   // для поточного розташування
 // Зміна черги: старий графік видаляється, новий завантажується одразу.
 esp_err_t schedule_set_group(const char *group);
 void schedule_get_info(SchedInfo *out);
@@ -57,6 +75,16 @@ void schedule_post_dst_event(bool summer);
 void schedule_post_ntp_event(int64_t elapsed_s, int64_t last_ts);
 void schedule_post_mem_event();
 void schedule_post_sched_lost_event(int64_t elapsed_s, int64_t last_ok_ts);
+
+// Банер і канал ДТЕК: які надзвичайні відключення оголошено (біти kSchedEmerg*) і його текст
+uint8_t schedule_emergency();
+void schedule_attention(char *buf, size_t size);
+// Текст оголошення про відключення виду kind: пост каналу або банер; повертає номер поста (0 — банер)
+uint32_t schedule_emerg_text(uint8_t kind, char *buf, size_t size);
+// Канал ДТЕК: коли востаннє прочитано (0 — ще ні) і остання помилка ("" — немає)
+int64_t schedule_channel_info(char *err, size_t size);
+// Тестове сповіщення: kind — kSchedEmergAvar / kSchedEmergExtra, on — запроваджено / скасовано
+void schedule_post_emerg_event(uint8_t kind, bool on, bool test);
 
 // Чи було відключення о ts за графіком (допуск cfg::kSchedToleranceSec)
 SchedVerdict schedule_classify(int64_t ts);

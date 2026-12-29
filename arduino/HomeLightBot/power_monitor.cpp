@@ -62,8 +62,8 @@ bool power_monitor_init()
     unit_cfg.ulp_mode = ADC_ULP_MODE_DISABLE;
     ESP_ERROR_CHECK(adc_oneshot_new_unit(&unit_cfg, &s_adc));
     adc_oneshot_chan_cfg_t ch_cfg = {};
-    ch_cfg.atten = ADC_ATTEN_DB_12;           // ~0..3.3 В, як analogSetAttenuation(ADC_11db) у v1.6
-    ch_cfg.bitwidth = ADC_BITWIDTH_12;        // 0..4095, поріг 3000 як у v1.6
+    ch_cfg.atten = ADC_ATTEN_DB_12;           // діапазон ~0..3,3 В
+    ch_cfg.bitwidth = ADC_BITWIDTH_12;        // значення 0..4095
     ESP_ERROR_CHECK(adc_oneshot_config_channel(s_adc, s_chan, &ch_cfg));
 
     // Кнопка BOOT і світлодіод
@@ -123,7 +123,11 @@ static void record_outage(PowerState &st, int64_t ts, int64_t mono)
     st.off_mono_us = mono;
     st.stats.off_ts = ts;
     st.stats.outage_flag = 1;
-    st.stats.outage_cnt++;
+    if (telegram_paused()) {
+        ESP_LOGI(TAG, "Пауза (/pause) — відключення не рахуємо в статистиці");
+    } else {
+        st.stats.outage_cnt++;
+    }
     if (ts == 0) {
         s_need_ts_fix = true;
     }
@@ -150,8 +154,10 @@ static void handle_power_on()
     int64_t mono = esp_timer_get_time();
     int64_t ts = now_ts_or_zero();
 
-    // За Unix-часом; якщо його ще немає — за esp_timer
+    // Тривалість: за Unix-часом або esp_timer. На паузі не оновлюємо
     int64_t off = time_resolve(st.stats.off_ts, st.off_mono_us);
+    uint32_t keep_last = st.stats.last_out_s;
+    bool paused = telegram_paused();
     if (ts > 0 && off > 0) {
         st.stats.last_out_s = static_cast<uint32_t>(ts - off);
         s_last_out_pending = false;
@@ -164,6 +170,10 @@ static void handle_power_on()
     } else {
         s_last_out_pending = true;
         s_need_ts_fix = true;
+    }
+    if (paused) {
+        st.stats.last_out_s = keep_last;
+        s_last_out_pending = false;
     }
     int64_t off_mono = st.off_mono_us;
     PowerState lost = st;
@@ -356,12 +366,14 @@ void power_monitor_start()
              (unsigned)stats.outage_cnt, stats.outage_flag, (unsigned)stats.last_out_s);
 
     if (stats.outage_flag && s_stable_on) {
-        // Відключення було зафіксовано, але відновлення — ні: акумулятор розрядився (логіка v1.6)
+        // Відключення без відновлення: плата вимкнулась, бо розрядився акумулятор
         ESP_LOGW(TAG, "Акумулятор розрядився під час відключення — живлення відновлено");
         st.power_on = true;
         st.on_ts = ts;
         st.on_mono_us = mono;
-        if (ts > 0 && stats.off_ts > 0) {
+        if (telegram_paused()) {
+            // пауза: «Останнє відключення» не змінюємо
+        } else if (ts > 0 && stats.off_ts > 0) {
             st.stats.last_out_s = static_cast<uint32_t>(ts - stats.off_ts);
         } else {
             s_last_out_pending = true;

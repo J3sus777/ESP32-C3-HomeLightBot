@@ -23,7 +23,10 @@
 
 #include "app_state.h"
 #include "auth.h"
+#include "ota.h"
+#include "storage.h"
 #include "config.h"
+#include "dtek_channel.h"
 #include "net_info.h"
 #include "power_monitor.h"
 #include "ping.h"
@@ -50,6 +53,13 @@ static bool s_offset_synced = false;
 static std::atomic<bool> s_settings_changed{true};
 static std::atomic<bool> s_test_req{false};
 static std::atomic<int> s_test_result{static_cast<int>(TgTestResult::None)};
+
+// Пауза: сповіщення не надсилаються, команди працюють
+static constexpr int64_t kPauseForever = INT64_MAX;
+static std::atomic<int64_t> s_pause_until{0};
+static std::atomic<bool> s_resume_req{false};
+static void pause_until_text(int64_t u, char *buf, size_t size);
+static void set_pause(int64_t until);
 
 static TgEvent s_cur;
 static bool s_has_cur = false;
@@ -153,7 +163,7 @@ static int http_call(const char *method_and_query, const char *json_body)
 }
 
 // Повертає HTTP-статус sendMessage (200 — успіх) або -1 при мережевій помилці.
-// markup — reply_markup (передається у власність), reply_to — id повідомлення, на яке відповідаємо.
+// markup — кнопки (звільняється тут); reply_to — id повідомлення для відповіді
 static int send_text(const char *chat_id, const char *text, cJSON *markup = nullptr, int64_t reply_to = 0)
 {
     cJSON *root = cJSON_CreateObject();
@@ -191,11 +201,22 @@ static int send_text(const char *chat_id, const char *text, cJSON *markup = null
     return status;
 }
 
+static void html_escape(const char *in, char *out, size_t size);
+
+// Назва надзвичайних відключень, що зараз діють (за банером ДТЕК); "" — немає
+static const char *emerg_name(uint8_t f)
+{
+    if ((f & kSchedEmergAvar) && (f & kSchedEmergExtra)) return "аварійні та екстрені";
+    if (f & kSchedEmergAvar) return "аварійні";
+    if (f & kSchedEmergExtra) return "екстрені";
+    return "";
+}
+
 // 400/403 — помилка адресата: повтор не допоможе
 static bool permanent_failure(int status) { return status == 400 || status == 403; }
 
 // ---------------------------------------------------------------------------
-// Тексти (максимально близько до v1.6)
+// Тексти повідомлень
 // ---------------------------------------------------------------------------
 static void append(char *buf, size_t size, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 static void append(char *buf, size_t size, const char *fmt, ...)
@@ -383,7 +404,12 @@ static void append_sched_verdict(int64_t off_ts)
         append(s_msg, sizeof(s_msg), "\n🗓 <b>Можливе відключення</b> за графіком (черга %s%s)", v.group, until);
         break;
     case SchedKind::Unplanned:
-        append(s_msg, sizeof(s_msg), "\n⚠️ Відключення <b>НЕ ЗА ГРАФІКОМ</b> (черга %s)", v.group);
+        if (schedule_emergency()) {
+            append(s_msg, sizeof(s_msg), "\n🚨 Відключення <b>НЕ ЗА ГРАФІКОМ</b> — ДТЕК оголосив %s відключення",
+                   emerg_name(schedule_emergency()));
+        } else {
+            append(s_msg, sizeof(s_msg), "\n⚠️ Відключення <b>НЕ ЗА ГРАФІКОМ</b> (черга %s)", v.group);
+        }
         break;
     case SchedKind::Unknown:
         append(s_msg, sizeof(s_msg), "\n❔ Графік черги %s на цей час невідомий", v.group);
@@ -554,6 +580,78 @@ static void build_event_text(const TgEvent &ev)
         break;
     }
 
+    case TgEventType::EmergOn:
+    case TgEventType::EmergOff: {
+        bool avar = (ev.sched_flags & kSchedEmergAvar) != 0;
+        if (ev.type == TgEventType::EmergOff && (ev.sched_flags & kSchedEmergExpired)) {
+            append(s_msg, sizeof(s_msg),
+                   "ℹ️ <b>ДТЕК понад %d год не підтверджує %s відключення</b>\n\n"
+                   "Повідомлення про скасування не було, але нових оголошень теж немає — бот знову орієнтується на графік.",
+                   static_cast<int>(cfg::kDtekTtlSec / 3600), avar ? "аварійні" : "екстрені");
+            break;
+        }
+        if (ev.type == TgEventType::EmergOff) {
+            append(s_msg, sizeof(s_msg),
+                   "✅ <b>ДТЕК: %s відключення скасовано</b>\n\n"
+                   "Оголошення ДТЕК більше немає — знову діють графіки стабілізаційних відключень.",
+                   avar ? "аварійні" : "екстрені");
+            break;
+        }
+        static char att[kDtekPostLen];   // не на стеку: лише задача telegram
+        static char att_html[kDtekPostLen + 64];
+        uint32_t post = 0;
+        if (ev.sched_possible) {
+            snprintf(att, sizeof(att), "У Києві та області запроваджено %s відключення (тестове повідомлення)",
+                     avar ? "аварійні" : "екстрені");
+        } else {
+            post = schedule_emerg_text(avar ? kSchedEmergAvar : kSchedEmergExtra, att, sizeof(att));
+        }
+        html_escape(att, att_html, sizeof(att_html));
+        append(s_msg, sizeof(s_msg),
+               "%s <b>ДТЕК: %s відключення%s</b>\n\n📢 %s\n\n"
+               "Під час %s відключень графіки не діють: оцінки «за графіком» неточні, попередження за графіком "
+               "тимчасово не надсилаються.",
+               avar ? "🚨" : "⚡", avar ? "АВАРІЙНІ" : "ЕКСТРЕНІ",
+               (ev.sched_flags & kSchedEmergOngoing) ? " тривають" : "", att_html, avar ? "аварійних" : "екстрених");
+        if (post) {
+            append(s_msg, sizeof(s_msg), "\n\n🔗 %s%lu", cfg::kDtekPostUrl, (unsigned long)post);
+        }
+        break;
+    }
+
+    case TgEventType::OtaScheduled:
+    case TgEventType::OtaCancel:
+    case TgEventType::OtaStart:
+    case TgEventType::OtaDone: {
+        char from[kOtaVerLen];
+        char to[kOtaVerLen];
+        ota_versions(from, to, sizeof(from));
+        if (ev.type == TgEventType::OtaScheduled) {
+            char when[24];
+            fmt_datetime(ev.sched_start, when, sizeof(when));
+            append(s_msg, sizeof(s_msg),
+                   "🗓 <b>Заплановано оновлення прошивки</b>\n\n🕐 Коли: %s\n📦 %s → %s\n\n"
+                   "На час оновлення (1–2 хв) бот стане на паузу.",
+                   when, from, to);
+        } else if (ev.type == TgEventType::OtaCancel) {
+            append(s_msg, sizeof(s_msg), "❎ <b>Заплановане оновлення прошивки скасовано</b>");
+        } else if (ev.type == TgEventType::OtaStart) {
+            append(s_msg, sizeof(s_msg),
+                   "🔄 <b>Оновлення прошивки</b>\n\n📦 %s → %s\n\n"
+                   "Бот на паузі, плата перезапускається — це займе 1–2 хв.",
+                   from, to);
+        } else if (ev.sched_flags) {
+            append(s_msg, sizeof(s_msg),
+                   "✅ <b>Оновлення пройшло успішно</b>\n\n📦 %s → %s%s",
+                   from, to, ev.sched_possible ? "\n\nПаузу знято — сповіщення знову надсилаються." : "");
+        } else {
+            append(s_msg, sizeof(s_msg),
+                   "⚠️ <b>Оновлення не вдалося</b>\n\nПлата працює на попередній прошивці: %s%s",
+                   to, ev.sched_possible ? "\n\nПаузу знято — сповіщення знову надсилаються." : "");
+        }
+        break;
+    }
+
     case TgEventType::LoginFail: {
         char when[24];
         fmt_datetime(ts, when, sizeof(when));
@@ -654,8 +752,20 @@ static bool event_needs_time(const TgEvent &ev)
 }
 
 // Надсилає подію в чат і групу; true — коли всі адресати отримали
+static bool pause_active()
+{
+    int64_t u = s_pause_until.load();
+    return u != 0 && (u == kPauseForever || static_cast<int64_t>(time(nullptr)) < u);
+}
+
 static bool send_event(TgEvent &ev)
 {
+    bool ota_ev = ev.type == TgEventType::OtaScheduled || ev.type == TgEventType::OtaCancel ||
+                  ev.type == TgEventType::OtaStart || ev.type == TgEventType::OtaDone;
+    if (pause_active() && !ota_ev) {
+        ESP_LOGI(TAG, "Пауза — подію %d не надсилаємо", static_cast<int>(ev.type));
+        return true;
+    }
     if (ev.type == TgEventType::Reminder && static_cast<int64_t>(time(nullptr)) >= ev.sched_start) {
         ESP_LOGW(TAG, "Попередження про відключення застаріло (не встигли надіслати) — пропущено");
         return true;
@@ -667,7 +777,7 @@ static bool send_event(TgEvent &ev)
     }
     build_event_text(ev);
     // Стартове — лише власнику, решта — і в групу
-    bool to_group = s_tg.group_id[0] != '\0' && ev.type != TgEventType::Startup;
+    bool to_group = s_tg.group_id[0] != '\0' && ev.type != TgEventType::Startup && !ev.owner_only;
 
     if (!(ev.sent_mask & 1)) {
         int st = send_text(s_tg.chat_id, s_msg);
@@ -692,6 +802,9 @@ static bool send_event(TgEvent &ev)
     bool done = (ev.sent_mask & 1) && (!to_group || (ev.sent_mask & 2));
     if (done) {
         ESP_LOGI(TAG, "Подію %d надіслано%s", static_cast<int>(ev.type), ev.deferred ? " (відкладено)" : "");
+        if (ev.type == TgEventType::OtaDone && ev.sched_possible) {
+            set_pause(0);   // паузу ставило оновлення — знімаємо
+        }
     }
     return done;
 }
@@ -699,10 +812,10 @@ static bool send_event(TgEvent &ev)
 // ---------------------------------------------------------------------------
 // Команди
 // ---------------------------------------------------------------------------
-// /queue і /reboot — лише власник і лише після PIN-коду
+// Адмін-команди (/queue, /region, /reboot, /pause) — лише власник і з PIN-кодом
 enum class Cmd : uint8_t {
     None, Question, Help, Info, Status, PowerInfo, Clear, Denied, Unknown,
-    Queue, Reboot, Cancel, OwnerOnly, Pin, QueuePick,
+    Queue, Reboot, Cancel, OwnerOnly, Pin, QueuePick, Pause, Resume, Region,
 };
 
 static char s_bot_name[40];   // username бота (getMe) — щоб у групі не відповідати на /cmd@ІншийБот
@@ -720,14 +833,17 @@ struct Incoming {
 };
 
 // Команда, що чекає на PIN-код
-enum class PendKind : uint8_t { None, Queue, Reboot };
+enum class PendKind : uint8_t { None, Queue, Reboot, Pause, Region };
 struct Pending {
     PendKind kind;
     char chat_id[cfg::kChatIdMaxLen + 1];
     char group[8];
+    uint32_t minutes;   // Pause: тривалість, 0 — до /resume
+    char region[kSchedRegionLen];   // Region: нове розташування
     int64_t expires_ms;
 };
 static Pending s_pend;
+
 
 static void copy_str(char *dst, size_t size, const char *src)
 {
@@ -799,6 +915,9 @@ static Cmd parse_cmd(const char *text, bool in_group, bool sender_owner)
     if (!strcmp(cmd, "/queue")) return sender_owner ? Cmd::Queue : Cmd::OwnerOnly;
     if (!strcmp(cmd, "/reboot")) return sender_owner ? Cmd::Reboot : Cmd::OwnerOnly;
     if (!strcmp(cmd, "/cancel")) return sender_owner ? Cmd::Cancel : Cmd::None;
+    if (!strcmp(cmd, "/pause")) return sender_owner ? Cmd::Pause : Cmd::OwnerOnly;
+    if (!strcmp(cmd, "/region")) return sender_owner ? Cmd::Region : Cmd::OwnerOnly;
+    if (!strcmp(cmd, "/resume")) return sender_owner ? Cmd::Resume : Cmd::OwnerOnly;
     return in_group ? Cmd::None : Cmd::Unknown;   // у групі чужі команди не коментуємо
 }
 
@@ -816,7 +935,7 @@ static int64_t max_update_id_by_scan()
     return max_id;
 }
 
-// Розбирає s_rx; заповнює до kTgUpdatesLimit вхідних команд. Дерево cJSON звільняється одразу.
+// Розбір відповіді getUpdates у масив вхідних команд
 static int parse_updates(Incoming *out, int max_out)
 {
     int count = 0;
@@ -840,7 +959,7 @@ static int parse_updates(Incoming *out, int max_out)
         if (cJSON_IsNumber(uid) && static_cast<int64_t>(uid->valuedouble) > s_last_update_id) {
             s_last_update_id = static_cast<int64_t>(uid->valuedouble);
         }
-        // Натискання кнопки: дані в callback_query, повідомлення з кнопками — в callback_query.message
+        // Натискання кнопки (callback_query)
         const cJSON *cb = cJSON_GetObjectItemCaseSensitive(upd, "callback_query");
         const cJSON *msg = cJSON_GetObjectItemCaseSensitive(cb ? cb : upd, "message");
         const cJSON *text = cb ? cJSON_GetObjectItemCaseSensitive(cb, "data")
@@ -925,6 +1044,11 @@ static void build_status_reply()
     char t2[48];
     s_msg[0] = '\0';
     append(s_msg, sizeof(s_msg), "📟 <b>Стан системи</b>\n");
+    if (pause_active()) {
+        char u[48];
+        pause_until_text(s_pause_until.load(), u, sizeof(u));
+        append(s_msg, sizeof(s_msg), "⏸ <b>Бот на паузі</b> %s — сповіщення не надсилаються\n", u);
+    }
     {
         size_t total = heap_caps_get_total_size(MALLOC_CAP_8BIT);
         size_t used = total - heap_caps_get_free_size(MALLOC_CAP_8BIT);
@@ -986,14 +1110,22 @@ static void build_powerinfo_reply()
     char since[128];
     power_fmt_since(st, since, sizeof(since));
     append(s_msg, sizeof(s_msg), "🕐 Стан електромережі незмінний з: %s\n", since);
-    append(s_msg, sizeof(s_msg), "📊 К-сть вимкнень електроенергії: %u\n", (unsigned)st.stats.outage_cnt);
+    append(s_msg, sizeof(s_msg), "📊 К-сть вимкнень електроенергії: %u%s\n", (unsigned)st.stats.outage_cnt,
+           pause_active() ? " (⏸ пауза — лічильник заморожено)" : "");
     fmt_duration(st.stats.last_out_s, t2, sizeof(t2));
     append(s_msg, sizeof(s_msg), "⏱ Останнє відключення: %s", st.stats.last_out_s ? t2 : "—");
     SchedInfo si;
     schedule_get_info(&si);
+    if (schedule_emergency()) {
+        append(s_msg, sizeof(s_msg), "\n🚨 ДТЕК оголосив <b>%s відключення</b> — графік зараз може не діяти",
+               emerg_name(schedule_emergency()));
+    }
+    if (!si.region[0]) {
+        append(s_msg, sizeof(s_msg), "\n🗓 Синхронізацію з графіками ДТЕК вимкнено");
+    }
     if (si.group[0]) {
         char day[96];
-        append(s_msg, sizeof(s_msg), "\n🗓 Графік, черга %s:\n", si.group);
+        append(s_msg, sizeof(s_msg), "\n🗓 Графік (%s), черга %s:\n", schedule_region_name(si.region), si.group);
         append(s_msg, sizeof(s_msg), "   сьогодні: %s\n", schedule_day_text(0, day, sizeof(day)) ? day : "немає даних");
         append(s_msg, sizeof(s_msg), "   завтра: %s", schedule_day_text(1, day, sizeof(day)) ? day : "немає даних");
     }
@@ -1031,7 +1163,7 @@ static void answer_callback(const char *cb_id, const char *text, bool alert)
     post_json("answerCallbackQuery", r);
 }
 
-// Видаляємо повідомлення з PIN-кодом, щоб він не лишався в чаті (у групі — якщо бот адміністратор)
+// Прибрати повідомлення з PIN-кодом із чату (у групі — якщо бот адмін)
 static void delete_message(const char *chat_id, int64_t msg_id)
 {
     cJSON *r = cJSON_CreateObject();
@@ -1043,27 +1175,51 @@ static void delete_message(const char *chat_id, int64_t msg_id)
 }
 
 // Кнопки черг 1.1 … 6.2 (поточна позначена ✅) і «Скасувати»
-static cJSON *queue_keyboard(const char *cur)
+static void add_btn(cJSON *row, const char *text, const char *data)
+{
+    cJSON *btn = cJSON_CreateObject();
+    cJSON_AddStringToObject(btn, "text", text);
+    cJSON_AddStringToObject(btn, "callback_data", data);
+    cJSON_AddItemToArray(row, btn);
+}
+
+// Кнопки черг. Київ (60 черг) — у два кроки: десяток, потім черга (економія буфера)
+static cJSON *queue_keyboard(const char *region, const char *cur, int from)
 {
     cJSON *m = cJSON_CreateObject();
     cJSON *rows = cJSON_AddArrayToObject(m, "inline_keyboard");
     cJSON *row = nullptr;
-    for (int a = 1; a <= 6; a++) {
-        for (int b = 1; b <= 2; b++) {
-            if ((a * 2 + b - 3) % 4 == 0) {
+    char label[24];
+    char data[16];
+    bool kyiv = !strcmp(region, "kyiv");
+    if (kyiv && from == 0) {
+        for (int a = 1; a <= 60; a += 10) {
+            if ((a - 1) % 30 == 0) {
                 row = cJSON_CreateArray();
                 cJSON_AddItemToArray(rows, row);
             }
-            char g[8];
-            char label[16];
-            char data[8];
-            snprintf(g, sizeof(g), "%d.%d", a, b);
-            snprintf(label, sizeof(label), "%s%s", strcmp(g, cur) ? "" : "✅ ", g);
-            snprintf(data, sizeof(data), "q:%s", g);
-            cJSON *btn = cJSON_CreateObject();
-            cJSON_AddStringToObject(btn, "text", label);
-            cJSON_AddStringToObject(btn, "callback_data", data);
-            cJSON_AddItemToArray(row, btn);
+            int cn = atoi(cur);
+            snprintf(label, sizeof(label), "%s%d–%d", cn >= a && cn < a + 10 ? "✅ " : "", a, a + 9);
+            snprintf(data, sizeof(data), "r:%d", a);
+            add_btn(row, label, data);
+        }
+    } else {
+        int lo = kyiv ? from : 1;
+        int hi = kyiv ? from + 9 : 6;
+        int subs = kyiv ? 1 : 2;   // у Києві в графіку лише підчерги .1
+        int i = 0;
+        for (int a = lo; a <= hi; a++) {
+            for (int b = 1; b <= subs; b++, i++) {
+                if (i % (kyiv ? 5 : 4) == 0) {
+                    row = cJSON_CreateArray();
+                    cJSON_AddItemToArray(rows, row);
+                }
+                char g[8];
+                snprintf(g, sizeof(g), "%d.%d", a, b);
+                snprintf(label, sizeof(label), "%s%s", strcmp(g, cur) ? "" : "✅ ", g);
+                snprintf(data, sizeof(data), "q:%s", g);
+                add_btn(row, label, data);
+            }
         }
     }
     row = cJSON_CreateArray();
@@ -1078,7 +1234,69 @@ static cJSON *queue_keyboard(const char *cur)
 // Що не виконано — для повідомлень «…, причина: …»
 static const char *pend_fail_text(PendKind k)
 {
-    return k == PendKind::Reboot ? "Плата не перезавантажена" : "Черга не змінена";
+    return k == PendKind::Reboot   ? "Плата не перезавантажена"
+           : k == PendKind::Pause  ? "Пауза не ввімкнена"
+           : k == PendKind::Region ? "Розташування не змінене"
+                                   : "Черга не змінена";
+}
+
+// Власнику і в групу (повідомлення про паузу)
+static void broadcast(const char *text)
+{
+    send_text(s_tg.chat_id, text);
+    if (s_tg.group_id[0]) {
+        send_text(s_tg.group_id, text);
+    }
+}
+
+static void pause_until_text(int64_t u, char *buf, size_t size)
+{
+    if (u == kPauseForever) {
+        snprintf(buf, size, "до /resume");
+        return;
+    }
+    char t[24];
+    fmt_datetime(u, t, sizeof(t));
+    snprintf(buf, size, "до %s", t);
+}
+
+static void set_pause(int64_t until)
+{
+    s_pause_until = until;
+    storage_save_pause(until);
+}
+
+// Зняти паузу: by_owner — командою, інакше — минув час
+static void end_pause(bool by_owner)
+{
+    set_pause(0);
+    ESP_LOGW(TAG, "Паузу знято (%s)", by_owner ? "власник" : "минув час");
+    broadcast(by_owner ? "▶️ <b>Паузу знято</b> — сповіщення знову надсилаються."
+                       : "▶️ <b>Пауза закінчилась</b> — сповіщення знову надсилаються.");
+}
+
+// Кнопки тривалості паузи
+static cJSON *pause_keyboard()
+{
+    static const struct { const char *label; const char *data; } kBtns[] = {
+        {"1 год", "p:60"}, {"3 год", "p:180"}, {"6 год", "p:360"},
+        {"12 год", "p:720"}, {"24 год", "p:1440"}, {"До /resume", "p:0"}, {"Скасувати", "p:x"},
+    };
+    static const int kRowEnd[] = {3, 5, 6, 7};
+    cJSON *m = cJSON_CreateObject();
+    cJSON *rows = cJSON_AddArrayToObject(m, "inline_keyboard");
+    int i = 0;
+    for (int end : kRowEnd) {
+        cJSON *row = cJSON_CreateArray();
+        for (; i < end; i++) {
+            cJSON *btn = cJSON_CreateObject();
+            cJSON_AddStringToObject(btn, "text", kBtns[i].label);
+            cJSON_AddStringToObject(btn, "callback_data", kBtns[i].data);
+            cJSON_AddItemToArray(row, btn);
+        }
+        cJSON_AddItemToArray(rows, row);
+    }
+    return m;
 }
 
 // Чи можна зараз просити PIN; якщо ні — текст відповіді вже в s_msg
@@ -1093,14 +1311,68 @@ static bool pin_ready(PendKind kind)
         return false;
     }
     if (auth_pin_locked(&left)) {
-        snprintf(s_msg, sizeof(s_msg), "❌ %s, причина: забагато невірних PIN-кодів. Спробуйте через %u хв.",
-                 pend_fail_text(kind), (unsigned)((left + 59) / 60));
+        s_msg[0] = '\0';   // після 3 невірних PIN-кодів адмін-команди мовчки ігноруються
         return false;
     }
     return true;
 }
 
-// Запит PIN-коду: force_reply, щоб відповідь дійшла до бота і в групі з режимом приватності
+// ---------------------------------------------------------------------------
+// Захист від спаму звичайними командами (адмін-команди власника не рахуються і працюють)
+static int64_t s_spam_ts[cfg::kTgSpamLimit + 1];   // моменти останніх команд, мс
+static int s_spam_n = 0;
+static int64_t s_spam_until_ms = 0;
+
+static bool is_admin(const Incoming &in)
+{
+    if (!in.sender_owner) {
+        return false;
+    }
+    switch (in.cmd) {
+    case Cmd::Queue: case Cmd::Reboot: case Cmd::Pause: case Cmd::Resume: case Cmd::Region:
+    case Cmd::Cancel: case Cmd::Pin: case Cmd::QueuePick:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// true — ігнорувати команду; 11-та команда за хвилину вмикає блокування
+static bool spam_blocked()
+{
+    int64_t now = mono_ms();
+    if (now < s_spam_until_ms) {
+        return true;
+    }
+    // Ковзне вікно: kTgSpamLimit + 1 останніх моментів
+    if (s_spam_n < cfg::kTgSpamLimit + 1) {
+        s_spam_ts[s_spam_n++] = now;
+    } else {
+        memmove(s_spam_ts, s_spam_ts + 1, sizeof(s_spam_ts[0]) * cfg::kTgSpamLimit);
+        s_spam_ts[cfg::kTgSpamLimit] = now;
+    }
+    if (s_spam_n <= cfg::kTgSpamLimit || now - s_spam_ts[0] > static_cast<int64_t>(cfg::kTgSpamWindowSec) * 1000) {
+        return false;
+    }
+    s_spam_until_ms = now + static_cast<int64_t>(cfg::kTgSpamBlockSec) * 1000;
+    s_spam_n = 0;
+    char until[16] = "";
+    if (time_is_synced()) {
+        fmt_hhmm(static_cast<int64_t>(time(nullptr)) + cfg::kTgSpamBlockSec, until, sizeof(until));
+    }
+    ESP_LOGW(TAG, "Захист від спаму: більше %d команд за хвилину — не відповідаємо %u хв", cfg::kTgSpamLimit,
+             (unsigned)(cfg::kTgSpamBlockSec / 60));
+    snprintf(s_msg, sizeof(s_msg),
+             "🚫 <b>Захист від спаму</b>\n\n"
+             "За хвилину надійшло більше %d запитів. Бот не відповідатиме на команди %u хв%s%s%s.\n"
+             "Сповіщення про світло надходять як і раніше, адмін-команди власника працюють.",
+             cfg::kTgSpamLimit, (unsigned)(cfg::kTgSpamBlockSec / 60), until[0] ? " (до " : "", until[0] ? until : "",
+             until[0] ? ")" : "");
+    broadcast(s_msg);
+    return true;
+}
+
+// Запит PIN-коду (force_reply — щоб бот бачив відповідь і в групі)
 static void ask_pin(const Incoming &in, PendKind kind, const char *group, const char *what)
 {
     s_pend.kind = kind;
@@ -1119,8 +1391,118 @@ static void ask_pin(const Incoming &in, PendKind kind, const char *group, const 
     send_text(in.chat_id, s_msg, m, in.cb_id[0] ? 0 : in.msg_id);
 }
 
+static void handle_pause_pick(const Incoming &in)
+{
+    if (!in.sender_owner) {
+        answer_callback(in.cb_id, "🔒 Поставити бота на паузу може лише власник", true);
+        return;
+    }
+    const char *v = in.arg + 2;   // після "p:"
+    if (!strcmp(v, "x")) {
+        s_pend.kind = PendKind::None;
+        answer_callback(in.cb_id, "Скасовано", false);
+        return;
+    }
+    char *end = nullptr;
+    unsigned long min = strtoul(v, &end, 10);
+    if (*end || min > 7 * 24 * 60) {
+        answer_callback(in.cb_id, nullptr, false);
+        return;
+    }
+    answer_callback(in.cb_id, nullptr, false);
+    if (!pin_ready(PendKind::Pause)) {
+        if (s_msg[0]) {
+            send_text(in.chat_id, s_msg);
+        }
+        return;
+    }
+    char what[96];
+    if (min) {
+        snprintf(what, sizeof(what), "Пауза бота на <b>%lu год</b>", min / 60);
+    } else {
+        snprintf(what, sizeof(what), "Пауза бота <b>до /resume</b>");
+    }
+    ask_pin(in, PendKind::Pause, "", what);
+    s_pend.minutes = static_cast<uint32_t>(min);
+}
+
+// /region: кнопки «Київ» / «Київська область» (поточне — з ✅)
+static cJSON *region_keyboard(const char *cur)
+{
+    cJSON *m = cJSON_CreateObject();
+    cJSON *rows = cJSON_AddArrayToObject(m, "inline_keyboard");
+    cJSON *row = cJSON_CreateArray();
+    cJSON_AddItemToArray(rows, row);
+    add_btn(row, strcmp(cur, "kyiv") ? "Київ" : "✅ Київ", "g:kyiv");
+    add_btn(row, strcmp(cur, "kyiv-region") ? "Київська область" : "✅ Київська область", "g:kyiv-region");
+    row = cJSON_CreateArray();
+    cJSON_AddItemToArray(rows, row);
+    add_btn(row, "Скасувати", "g:x");
+    return m;
+}
+
+static void handle_region_pick(const Incoming &in)
+{
+    if (!in.sender_owner) {
+        answer_callback(in.cb_id, "🔒 Змінити розташування може лише власник", true);
+        return;
+    }
+    const char *r = in.arg + 2;   // після "g:"
+    if (!strcmp(r, "x")) {
+        s_pend.kind = PendKind::None;
+        answer_callback(in.cb_id, "Скасовано", false);
+        return;
+    }
+    if (!schedule_region_valid(r)) {
+        answer_callback(in.cb_id, nullptr, false);
+        return;
+    }
+    SchedInfo si;
+    schedule_get_info(&si);
+    if (!strcmp(si.region, r)) {
+        answer_callback(in.cb_id, "Це вже поточне розташування", false);
+        return;
+    }
+    answer_callback(in.cb_id, nullptr, false);
+    if (!pin_ready(PendKind::Region)) {
+        if (s_msg[0]) {
+            send_text(in.chat_id, s_msg);
+        }
+        return;
+    }
+    char what[128];
+    snprintf(what, sizeof(what), "Зміна розташування: %s → <b>%s</b>",
+             si.region[0] ? schedule_region_name(si.region) : "синхронізацію вимкнено", schedule_region_name(r));
+    ask_pin(in, PendKind::Region, "", what);
+    copy_str(s_pend.region, sizeof(s_pend.region), r);
+}
+
 static void handle_queue_pick(const Incoming &in)
 {
+    if (!strncmp(in.arg, "g:", 2)) {
+        handle_region_pick(in);
+        return;
+    }
+    if (!strncmp(in.arg, "p:", 2)) {
+        handle_pause_pick(in);
+        return;
+    }
+    if (!strncmp(in.arg, "r:", 2)) {   // Київ: вибрано десяток черг
+        if (!in.sender_owner) {
+            answer_callback(in.cb_id, "🔒 Змінити чергу може лише власник", true);
+            return;
+        }
+        answer_callback(in.cb_id, nullptr, false);
+        SchedInfo si;
+        schedule_get_info(&si);
+        int from = atoi(in.arg + 2);
+        if (strcmp(si.region, "kyiv") != 0 || from < 1 || from > 51) {
+            return;
+        }
+        snprintf(s_msg, sizeof(s_msg), "🗓 Київ, черги %d.1–%d.1:", from, from + 9);
+        send_text(in.chat_id, s_msg, queue_keyboard(si.region, si.group, from));
+        return;
+    }
     if (!in.sender_owner) {
         answer_callback(in.cb_id, "🔒 Змінити чергу може лише власник", true);
         return;
@@ -1143,7 +1525,9 @@ static void handle_queue_pick(const Incoming &in)
     }
     answer_callback(in.cb_id, nullptr, false);
     if (!pin_ready(PendKind::Queue)) {
-        send_text(in.chat_id, s_msg);
+        if (s_msg[0]) {
+            send_text(in.chat_id, s_msg);
+        }
         return;
     }
     char what[96];
@@ -1164,7 +1548,8 @@ static void handle_pin(const Incoming &in)
     }
     int left = 0;
     uint32_t lock_s = 0;
-    AuthResult r = auth_check_pin(in.arg, &left, &lock_s);
+    bool just_locked = false;
+    AuthResult r = auth_check_pin(in.arg, &left, &lock_s, &just_locked);
     if (r == AuthResult::Wrong) {
         snprintf(s_msg, sizeof(s_msg), "❌ Невірний PIN-код. Залишилось спроб: %d. Скасувати — /cancel", left);
         send_text(in.chat_id, s_msg);
@@ -1172,10 +1557,57 @@ static void handle_pin(const Incoming &in)
     }
     s_pend.kind = PendKind::None;
     if (r == AuthResult::Locked) {
+        if (just_locked) {
+            char until[16] = "";
+            if (time_is_synced()) {
+                fmt_hhmm(static_cast<int64_t>(time(nullptr)) + lock_s, until, sizeof(until));
+            }
+            snprintf(s_msg, sizeof(s_msg),
+                     "🔒 <b>Захист адмін-команд</b>\n\n"
+                     "%d невірні PIN-коди поспіль (%s). Адмін-команди (/queue, /region, /reboot, /pause, /resume) "
+                     "заблоковано на %u хв%s%s%s — бот на них не відповідатиме.\n\n"
+                     "Якщо це були не ви — змініть PIN-код у веб-інтерфейсі (вкладка «Безпека»).",
+                     cfg::kTgPinMaxFails, pend_fail_text(p.kind), (unsigned)(cfg::kTgPinLockSec / 60),
+                     until[0] ? " (до " : "", until, until[0] ? ")" : "");
+            broadcast(s_msg);
+        }
+        return;
+    }
+    if (p.kind == PendKind::Region) {
+        SchedInfo before;
+        schedule_get_info(&before);
+        if (schedule_set_region(p.region) != ESP_OK) {
+            send_text(in.chat_id, "⚠️ Розташування не змінене, причина: не вдалося зберегти в пам'ять плати.");
+            return;
+        }
+        SchedInfo si;
+        schedule_get_info(&si);
         snprintf(s_msg, sizeof(s_msg),
-                 "🔒 %s, причина: забагато невірних PIN-кодів — команди заблоковано на %u хв.",
-                 pend_fail_text(p.kind), (unsigned)((lock_s + 59) / 60));
+                 "✅ Розташування змінено: %s → <b>%s</b>\n\n"
+                 "Черга: <b>%s</b> — перевірте, чи це ваша черга для нового розташування (%s), інакше змініть її: /queue\n"
+                 "Графік завантажиться за кілька секунд — /powerinfo",
+                 before.region[0] ? schedule_region_name(before.region) : "синхронізацію вимкнено",
+                 schedule_region_name(si.region), si.group, !strcmp(si.region, "kyiv") ? "1.1…60.1" : "1.1…6.2");
         send_text(in.chat_id, s_msg);
+        return;
+    }
+    if (p.kind == PendKind::Pause) {
+        if (p.minutes && !time_is_synced()) {
+            send_text(in.chat_id, "⚠️ Пауза не ввімкнена, причина: час ще не синхронізовано.");
+            return;
+        }
+        int64_t until = p.minutes ? static_cast<int64_t>(time(nullptr)) + static_cast<int64_t>(p.minutes) * 60
+                                  : kPauseForever;
+        set_pause(until);
+        char u[48];
+        pause_until_text(until, u, sizeof(u));
+        ESP_LOGW(TAG, "Пауза з Telegram: %s", u);
+        snprintf(s_msg, sizeof(s_msg),
+                 "⏸ <b>Бот на паузі</b> %s (планові роботи)\n\n"
+                 "Сповіщення про світло, графік і службові не надсилаються, команди працюють. "
+                 "Зняти паузу — /resume (власник).",
+                 u);
+        broadcast(s_msg);
         return;
     }
     if (p.kind == PendKind::Reboot) {
@@ -1201,6 +1633,33 @@ static void handle_pin(const Incoming &in)
 static void handle_incoming(const Incoming &in)
 {
     s_msg[0] = '\0';
+    bool admin = is_admin(in);
+    if (!admin && spam_blocked()) {
+        return;   // захист від спаму: звичайні команди ігноруємо
+    }
+    s_msg[0] = '\0';
+    if (admin && in.cmd != Cmd::Cancel && auth_pin_locked(nullptr)) {
+        if (in.cb_id[0]) {
+            answer_callback(in.cb_id, nullptr, false);
+        }
+        return;   // після 3 невірних PIN-кодів адмін-команди мовчки ігноруються
+    }
+    // Без заданого PIN-коду адмін-команди не працюють
+    if (admin && !auth_has_pin() &&
+        (in.cmd == Cmd::Queue || in.cmd == Cmd::Region || in.cmd == Cmd::Pause || in.cmd == Cmd::Reboot ||
+         in.cmd == Cmd::Resume)) {
+        PendKind k = in.cmd == Cmd::Queue ? PendKind::Queue : in.cmd == Cmd::Region ? PendKind::Region
+                   : in.cmd == Cmd::Pause ? PendKind::Pause : PendKind::Reboot;
+        if (in.cmd == Cmd::Resume) {
+            snprintf(s_msg, sizeof(s_msg),
+                     "❌ Паузу не знято, причина: PIN-код не задано.\n\nЗадайте його у веб-інтерфейсі (вкладка "
+                     "«Безпека») або зніміть паузу командою resume у Serial Monitor.");
+        } else {
+            pin_ready(k);
+        }
+        send_text(in.chat_id, s_msg);
+        return;
+    }
     switch (in.cmd) {
     case Cmd::QueuePick:
         handle_queue_pick(in);
@@ -1211,11 +1670,46 @@ static void handle_incoming(const Incoming &in)
     case Cmd::Queue: {
         SchedInfo si;
         schedule_get_info(&si);
-        snprintf(s_msg, sizeof(s_msg), "🗓 Поточна черга: <b>%s</b>\n\nОберіть нову чергу:",
-                 si.group[0] ? si.group : "не задана");
-        send_text(in.chat_id, s_msg, queue_keyboard(si.group));
+        if (!si.region[0]) {
+            snprintf(s_msg, sizeof(s_msg),
+                     "🗓 Синхронізацію з графіками ДТЕК вимкнено. Увімкніть її командою /region (виберіть розташування) "
+                     "або у веб-інтерфейсі: «Налаштування синхронізації» → «Графік відключень ДТЕК».");
+            break;
+        }
+        snprintf(s_msg, sizeof(s_msg), "🗓 %s, поточна черга: <b>%s</b>\n\nОберіть нову чергу:",
+                 schedule_region_name(si.region), si.group[0] ? si.group : "не задана");
+        send_text(in.chat_id, s_msg, queue_keyboard(si.region, si.group, 0));
         return;
     }
+    case Cmd::Region: {
+        SchedInfo si;
+        schedule_get_info(&si);
+        snprintf(s_msg, sizeof(s_msg), "📍 Поточне розташування: <b>%s</b>\n\nОберіть розташування для графіка відключень:",
+                 si.region[0] ? schedule_region_name(si.region) : "синхронізацію з графіками вимкнено");
+        send_text(in.chat_id, s_msg, region_keyboard(si.region));
+        return;
+    }
+    case Cmd::Pause: {
+        int64_t u = s_pause_until.load();
+        char cur[64] = "";
+        if (pause_active()) {
+            char t[48];
+            pause_until_text(u, t, sizeof(t));
+            snprintf(cur, sizeof(cur), "Зараз бот уже на паузі %s.\n\n", t);
+        }
+        snprintf(s_msg, sizeof(s_msg),
+                 "⏸ %sНа скільки поставити бота на паузу? Сповіщення не надсилатимуться, команди працюватимуть.",
+                 cur);
+        send_text(in.chat_id, s_msg, pause_keyboard());
+        return;
+    }
+    case Cmd::Resume:
+        if (!pause_active()) {
+            snprintf(s_msg, sizeof(s_msg), "Бот не на паузі");
+            break;
+        }
+        end_pause(true);
+        return;
     case Cmd::Reboot:
         if (pin_ready(PendKind::Reboot)) {
             ask_pin(in, PendKind::Reboot, "", "Перезавантаження плати");
@@ -1245,7 +1739,10 @@ static void handle_incoming(const Incoming &in)
                  "/powerinfo - Електромережа, статистика і графік відключень\n"
                  "/clear_data - Очистити статистику%s\n"
                  "/queue - Змінити чергу відключень (власник, PIN-код)\n"
-                 "/reboot - Перезавантажити плату (власник, PIN-код)\n\n"
+                 "/region - Змінити розташування: Київ / Київська область (власник, PIN-код)\n"
+                 "/reboot - Перезавантажити плату (власник, PIN-код)\n"
+                 "/pause - Пауза сповіщень на час робіт (власник, PIN-код)\n"
+                 "/resume - Зняти паузу (власник)\n\n"
                  "💡 Напишіть «Світло?» — бот відповість, чи є світло зараз",
                  in.name, in.in_group ? " (лише власник)" : "");
         break;
@@ -1259,13 +1756,14 @@ static void handle_incoming(const Incoming &in)
                  " • Працює від акумулятора\n"
                  " • Веб-інтерфейс з налаштуваннями і перевіркою зв'язку\n"
                  " • Відповідає на «Світло?» і команди — в особистому чаті та в групі\n"
-                 " • Зміна черги і перезавантаження з Telegram — з PIN-кодом\n\n"
+                 " • Зміна розташування, черги, перезавантаження і пауза з Telegram — з PIN-кодом\n\n"
                  "🗓 Графік відключень ДТЕК:\n"
                  " • Відключення <b>за графіком</b> чи <b>не за графіком</b>\n"
                  " • Світло з'явилося за графіком, раніше чи із запізненням\n"
                  " • Попередження за 30 хв до відключення\n"
                  " • Щодня о 08:00 — графік на сьогодні\n"
-                 " • Сповіщення, коли графік оновився\n\n"
+                 " • Сповіщення, коли графік оновився\n"
+                 " • Сповіщення про аварійні та екстрені відключення (за оголошенням ДТЕК)\n\n"
                  "☁️ Бот Cloudflare:\n"
                  " • Сповіщення, якщо плата годину не на зв'язку (немає світла, інтернету або плата зависла)\n\n"
                  "🛠 Службові сповіщення:\n"
@@ -1297,7 +1795,9 @@ static void handle_incoming(const Incoming &in)
     case Cmd::None:
         return;
     }
-    send_text(in.chat_id, s_msg);
+    if (s_msg[0]) {
+        send_text(in.chat_id, s_msg);
+    }
 }
 
 static void json_str_field(const char *key, char *out, size_t size);
@@ -1353,7 +1853,7 @@ static void do_test()
 }
 
 // ---------------------------------------------------------------------------
-// Перевірка зв'язку з Telegram без надсилання повідомлень: getMe (токен) + getChat (власник, група)
+// Перевірка зв'язку без повідомлень: getMe + getChat
 // ---------------------------------------------------------------------------
 static std::atomic<bool> s_check_req{false};
 static std::atomic<int> s_check_state{static_cast<int>(TgTestResult::None)};
@@ -1512,6 +2012,17 @@ static void telegram_task(void *)
             continue;
         }
 
+        // Пауза: зняти на вимогу (Serial Monitor) або коли минув час
+        if (s_resume_req.exchange(false) && s_pause_until.load() != 0) {
+            end_pause(true);
+        }
+        {
+            int64_t pu = s_pause_until.load();
+            if (pu != 0 && pu != kPauseForever && static_cast<int64_t>(time(nullptr)) >= pu) {
+                end_pause(false);
+            }
+        }
+
         // 1) Сповіщення про світло — найвищий пріоритет
         if (!s_has_cur && xQueueReceive(s_queue, &s_cur, 0) == pdTRUE) {
             s_has_cur = true;
@@ -1556,6 +2067,36 @@ void telegram_init()
 {
     s_queue = xQueueCreate(cfg::kTgQueueLen, sizeof(TgEvent));
     configASSERT(s_queue);
+    int64_t pu = 0;
+    storage_load_pause(&pu);
+    s_pause_until = pu;
+    if (pu) {
+        ESP_LOGW(TAG, "Бот на паузі (до %s)", pu == kPauseForever ? "/resume" : "заданого часу");
+    }
+}
+
+int64_t telegram_pause_until() { return s_pause_until.load(); }
+
+bool telegram_paused() { return pause_active(); }
+
+bool telegram_pause_for_update(int64_t until)
+{
+    if (pause_active()) {
+        return false;
+    }
+    set_pause(until);
+    ESP_LOGW(TAG, "Пауза на час оновлення прошивки");
+    return true;
+}
+
+bool telegram_idle() { return s_queue && uxQueueMessagesWaiting(s_queue) == 0 && !s_has_cur; }
+
+void telegram_request_resume()
+{
+    s_resume_req = true;
+    if (s_task) {
+        xTaskNotifyGive(s_task);
+    }
 }
 
 void telegram_start()

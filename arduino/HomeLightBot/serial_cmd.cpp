@@ -16,6 +16,7 @@
 #include "app_state.h"
 #include "auth.h"
 #include "config.h"
+#include "dtek_channel.h"
 #include "net_info.h"
 #include "ping.h"
 #include "power_monitor.h"
@@ -96,6 +97,11 @@ static void cmd_help()
     out("  ntp_test / mem_test      - тестове сповіщення в Telegram: немає NTP / проблеми з пам'яттю");
     out("  sched_test               - тестове сповіщення в Telegram: графік ДТЕК не оновлюється");
     out("  login_test               - тестове сповіщення в Telegram: невдалі спроби входу");
+    out("  resume                   - зняти паузу бота (/pause), якщо немає доступу до Telegram");
+    out("  emerg_test [extra] [off] - тестове сповіщення: аварійні (екстрені) відключення запроваджено (скасовано)");
+    out("  banner                   - банер і канал ДТЕК: чи діють аварійні / екстрені відключення");
+    out("  sched_district <0-7>     - район Київської області для постів ДТЕК (без номера — список)");
+    out("  sched_region <kyiv|kyiv-region|off> - розташування для графіка: Київ, Київська область, вимкнути");
     out("  sched_at ГГ:ХХ           - як графік оцінить відключення сьогодні о ГГ:ХХ (без Telegram)");
     out("  cf_test                  - тестове сповіщення в Telegram: немає зв'язку з Cloudflare");
     out("  tg_check                 - перевірити зв'язок з Telegram (без повідомлень у чат)");
@@ -354,6 +360,50 @@ static void execute(char *line)
     } else if (!strcmp(line, "ping_off")) {
         ping_set("", "");
         out("Пінг бота Cloudflare вимкнено");
+    } else if (!strcmp(line, "emerg_test")) {
+        if (!state_telegram_configured()) {
+            out("Telegram не налаштовано — сповіщення нікуди надсилати");
+        } else {
+            uint8_t kind = strstr(args, "extra") ? kSchedEmergExtra : kSchedEmergAvar;
+            bool on = strstr(args, "off") == nullptr;
+            schedule_post_emerg_event(kind, on, true);
+            out("Тестове сповіщення «%s відключення %s» поставлено в чергу",
+                kind == kSchedEmergAvar ? "аварійні" : "екстрені", on ? "запроваджено" : "скасовано");
+        }
+    } else if (!strcmp(line, "resume")) {
+        if (telegram_pause_until() == 0) {
+            out("Бот не на паузі");
+        } else {
+            telegram_request_resume();
+            out("Паузу буде знято — власник і група отримають повідомлення");
+        }
+    } else if (!strcmp(line, "sched_region")) {
+        if (schedule_set_region(args) != ESP_OK) {
+            out("Потрібно: sched_region kyiv (Київ), sched_region kyiv-region (Київська область) або sched_region off");
+        } else {
+            SchedInfo si;
+            schedule_get_info(&si);
+            out("Графік ДТЕК: %s%s%s", schedule_region_name(si.region), si.group[0] ? ", черга " : "", si.group);
+        }
+    } else if (!strcmp(line, "sched_district")) {
+        bool valid = args[0] >= '0' && args[0] <= '0' + kDtekDistricts && !args[1];
+        if (!valid || schedule_set_district(args[0] - '0') != ESP_OK) {
+            out("Потрібно: sched_district <0-7> (0 — не вибрано):");
+            for (int i = 1; i <= kDtekDistricts; i++) {
+                out("  %d - %s", i, dtek_district_name(i));
+            }
+        }
+        int d = schedule_district();
+        out("Район: %s", d ? dtek_district_name(d) : "не вибрано (вся область)");
+    } else if (!strcmp(line, "banner")) {
+        static char att[kSchedAttentionLen];
+        schedule_attention(att, sizeof(att));
+        uint8_t f = schedule_emergency();
+        char ch_err[64];
+        bool ch_read = schedule_channel_info(ch_err, sizeof(ch_err)) > 0;
+        out("Канал ДТЕК: %s", ch_err[0] ? ch_err : ch_read ? "прочитано" : "ще не прочитано");
+        out("Банер ДТЕК: %s", att[0] ? att : "(немає або ще не завантажено)");
+        out("Аварійні: %s, екстрені: %s", (f & kSchedEmergAvar) ? "так" : "ні", (f & kSchedEmergExtra) ? "так" : "ні");
     } else if (!strcmp(line, "login_test")) {
         if (!state_telegram_configured()) {
             out("Telegram не налаштовано — сповіщення нікуди надсилати");
@@ -416,7 +466,7 @@ static void execute(char *line)
         if (!state_telegram_configured()) {
             out("Telegram не налаштовано — сповіщення нікуди надсилати");
         } else if (!si.group[0]) {
-            out("Черга ДТЕК не задана — задайте її у веб-інтерфейсі (вкладка «Налаштування синхронізації»)");
+            out("Синхронізацію з графіками ДТЕК вимкнено або черга не задана (вкладка «Налаштування синхронізації»)");
         } else {
             int64_t ago = si.fetched_ts > 0 && time_is_synced() ? static_cast<int64_t>(time(nullptr)) - si.fetched_ts : 0;
             schedule_post_sched_lost_event(ago, si.fetched_ts);

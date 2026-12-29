@@ -32,5 +32,5 @@ int64_t time_resolve(int64_t ts, int64_t mono_us);
 void fmt_datetime(int64_t ts, char *buf, size_t size);
 // "ГГ:ХХ" або "час уточнюється"
 void fmt_hhmm(int64_t ts, char *buf, size_t size);
-// Тривалість у стилі v1.6: "1 д. 2 год. 3 хв." / "4 хв. 5 сек."
+// Тривалість: "1 д. 2 год. 3 хв." / "4 хв. 5 сек."
 void fmt_duration(int64_t seconds, char *buf, size_t size);

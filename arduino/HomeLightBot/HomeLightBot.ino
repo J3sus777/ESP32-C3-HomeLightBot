@@ -1,10 +1,10 @@
 /*
- * HomeLightBot v2.0.0 (Arduino) — прошивка для ESP32-C3 SuperMini, версія для Arduino IDE
+ * HomeLightBot v2.0.1 (Arduino) — прошивка для ESP32-C3 SuperMini, версія для Arduino IDE
  *
  * Стежить за електромережею, сповіщає в Telegram, знає графік відключень ДТЕК.
  *
  * Arduino IDE: плата "ESP32C3 Dev Module" (esp32 3.3.x / 4.0.x), USB CDC On Boot: Enabled,
- * Partition Scheme: Huge APP. Сторонні бібліотеки не потрібні.
+ * Partition Scheme: Minimal SPIFFS (1.9MB APP with OTA) — для оновлення через веб-інтерфейс. Сторонні бібліотеки не потрібні.
  * Налаштування і перший запуск — README.md у корені проєкту; команди Serial Monitor — help.
  *
  * Окремий продукт, натхненний проєктом Light Watcher v1.6:
@@ -44,6 +44,7 @@
 #include "auth.h"
 #include "config.h"
 #include "net_info.h"
+#include "ota.h"
 #include "ping.h"
 #include "power_monitor.h"
 #include "schedule.h"
@@ -77,6 +78,7 @@ void setup()
     // Пріоритет: детекція світла -> Wi-Fi -> Telegram -> веб-інтерфейс
     power_monitor_init();
     telegram_init();
+    ota_init();      // після telegram_init: сповіщення про результат оновлення
     schedule_init();
     ping_init();
 

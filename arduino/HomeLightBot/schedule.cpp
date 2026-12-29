@@ -1,6 +1,7 @@
 #include "schedule.h"
 
 #include <atomic>
+#include <initializer_list>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +21,8 @@
 
 #include "app_state.h"
 #include "config.h"
+#include "dtek_channel.h"
+#include "ota.h"
 #include "ping.h"
 #include "storage.h"
 #include "telegram.h"
@@ -43,21 +46,39 @@ struct Day {
 // Зберігається в NVS як blob; при зміні структури — збільшити версію
 struct Cache {
     uint32_t version;
+    char region[kSchedRegionLen];
     char group[kSchedGroupLen];
     int64_t fetched_ts;
     char src_update[20];
     Day days[kDays];
 };
-constexpr uint32_t kCacheVersion = 1;
+constexpr uint32_t kCacheVersion = 2;
 
 SemaphoreHandle_t s_mtx;
 TaskHandle_t s_task;
 Cache s_cache;                    // під s_mtx
-char s_group[kSchedGroupLen];     // під s_mtx
+char s_group[kSchedGroupLen];     // під s_mtx; "" — синхронізацію вимкнено
+char s_region[kSchedRegionLen];   // під s_mtx; "" — синхронізацію вимкнено
 uint32_t s_gen;                   // під s_mtx; змінюється з кожною зміною черги
 char s_error[64];                 // під s_mtx
 bool s_loading;                   // під s_mtx
 std::atomic<bool> s_force{true};
+std::atomic<uint8_t> s_emerg{0};             // біти kSchedEmerg*: банер або канал ДТЕК
+uint8_t s_district;                          // під s_mtx: район області 1…7, 0 — не вибрано
+std::atomic<uint32_t> s_place_gen{0};        // змінюється під s_mtx з розташуванням чи районом
+// Джерела; пише лише задача sched
+uint8_t s_banner;
+bool s_banner_known;
+bool s_ch_known;
+int64_t s_ch_next_ms;
+DtekState s_ch;
+uint32_t s_ch_hit;                           // останній пост про відключення у місці користувача
+uint32_t s_ch_named;                         // … де район названо прямо
+uint8_t s_ch_flags;                          // під s_mtx
+char s_ch_text[kDtekPostLen];                // під s_mtx
+char s_ch_error[64];                         // під s_mtx
+int64_t s_ch_ts;                             // під s_mtx
+char s_attention[kSchedAttentionLen];        // під s_mtx: текст банера
 // Перевірка зв'язку з дзеркалом: 0 — немає, 1 — триває, 2 — успіх, 3 — помилка
 std::atomic<int> s_check_state{0};
 char s_check_text[160];   // пише лише задача sched, до зміни s_check_state
@@ -99,7 +120,7 @@ void clear_cache(Cache *c)
 }
 
 // ---------------------------------------------------------------------------
-// Потоковий розбір JSON (~70 КБ не влазить у пам'ять): беремо лише fact.data.<день>.GPV<черга>.
+// Потоковий розбір JSON (файл ~70 КБ): лише fact.data.<день>.GPV<черга>
 // ---------------------------------------------------------------------------
 class Sax {
 public:
@@ -112,6 +133,10 @@ public:
         err_ = false;
         ndays = 0;
         update[0] = '\0';
+        attention[0] = '\0';
+        att_len_ = 0;
+        cap_ = false;
+        uni_ = 0;
         for (Day &d : days) {
             d.midnight = 0;
             memset(d.half, kNone, sizeof(d.half));
@@ -123,16 +148,31 @@ public:
         for (size_t i = 0; i < n && !err_; i++) {
             char c = p[i];
             if (in_str_) {
-                if (esc_) {
+                if (uni_ > 0) {   // \uXXXX
+                    uni_val_ = uni_val_ * 16 + static_cast<uint32_t>(hexval(c));
+                    if (--uni_ == 0 && cap_) {
+                        att_utf8(uni_val_);
+                    }
+                } else if (esc_) {
                     add(c);
                     esc_ = false;
+                    if (c == 'u') {
+                        uni_ = 4;
+                        uni_val_ = 0;
+                    } else if (cap_) {
+                        att_add(c == 'n' || c == 'r' || c == 't' ? ' ' : c);
+                    }
                 } else if (c == '\\') {
                     esc_ = true;
                 } else if (c == '"') {
                     in_str_ = false;
+                    cap_ = false;
                     end_string();
                 } else {
                     add(c);
+                    if (cap_) {
+                        att_add(c);
+                    }
                 }
                 continue;
             }
@@ -146,7 +186,15 @@ public:
                 on_value(buf_);
             }
             switch (c) {
-            case '"': in_str_ = true; len_ = 0; break;
+            case '"':
+                in_str_ = true;
+                len_ = 0;
+                cap_ = is_attention_text();
+                if (cap_) {
+                    att_len_ = 0;
+                    attention[0] = '\0';
+                }
+                break;
             case '{': push(true); break;
             case '[': push(false); break;
             case '}':
@@ -164,8 +212,53 @@ public:
     Day days[kDays];
     int ndays = 0;
     char update[20];
+    char attention[kSchedAttentionLen];   // банер ДТЕК (attention.text)
 
 private:
+    // Значення attention.text: рядок у об'єкті "attention" під ключем "text"
+    bool is_attention_text()
+    {
+        Frame *f = top();
+        return depth_ == 2 && f && f->obj && !f->want_key && !strcmp(f->name, "attention") && !strcmp(f->key, "text");
+    }
+
+    static int hexval(char c)
+    {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return 0;
+    }
+
+    void att_add(char c)
+    {
+        if (att_len_ + 1 < sizeof(attention)) {
+            attention[att_len_++] = c;
+            attention[att_len_] = '\0';
+        }
+    }
+
+    void att_utf8(uint32_t u)
+    {
+        if (u < 0x80) {
+            att_add(static_cast<char>(u));
+        } else if (u < 0x800) {
+            if (att_len_ + 3 < sizeof(attention)) {
+                att_add(static_cast<char>(0xC0 | (u >> 6)));
+                att_add(static_cast<char>(0x80 | (u & 0x3F)));
+            }
+        } else if (att_len_ + 4 < sizeof(attention)) {
+            att_add(static_cast<char>(0xE0 | (u >> 12)));
+            att_add(static_cast<char>(0x80 | ((u >> 6) & 0x3F)));
+            att_add(static_cast<char>(0x80 | (u & 0x3F)));
+        }
+    }
+
+    size_t att_len_ = 0;
+    bool cap_ = false;
+    int uni_ = 0;
+    uint32_t uni_val_ = 0;
+
     static constexpr int kMaxDepth = 8;
     struct Frame {
         bool obj;
@@ -304,14 +397,16 @@ void log_dns(const char *host)
 Sax s_sax;            // лише задача sched
 char s_chunk[1024];   // лише задача sched
 
-bool fetch(const char *group, Cache *out, char *err, size_t err_size)
+bool fetch(const char *region, const char *group, Cache *out, char *err, size_t err_size)
 {
     char gpv[12];
     snprintf(gpv, sizeof(gpv), "GPV%s", group);
     s_sax.reset(gpv);
+    char url[128];
+    snprintf(url, sizeof(url), "%s%s.json", cfg::kSchedUrlBase, region);
 
     esp_http_client_config_t c = {};
-    c.url = cfg::kSchedUrl;
+    c.url = url;
     c.timeout_ms = cfg::kSchedHttpTimeoutMs;
     c.crt_bundle_attach = esp_crt_bundle_attach;
     c.buffer_size = 1024;
@@ -360,6 +455,7 @@ bool fetch(const char *group, Cache *out, char *err, size_t err_size)
 
     clear_cache(out);
     out->version = kCacheVersion;
+    copy_str(out->region, sizeof(out->region), region);
     copy_str(out->group, sizeof(out->group), group);
     out->fetched_ts = time(nullptr);
     copy_str(out->src_update, sizeof(out->src_update), s_sax.update);
@@ -379,7 +475,7 @@ bool fetch(const char *group, Cache *out, char *err, size_t err_size)
 
 bool same_content(const Cache &a, const Cache &b)
 {
-    return !strcmp(a.group, b.group) && !strcmp(a.src_update, b.src_update) &&
+    return !strcmp(a.region, b.region) && !strcmp(a.group, b.group) && !strcmp(a.src_update, b.src_update) &&
            !memcmp(a.days, b.days, sizeof(a.days));
 }
 
@@ -472,8 +568,8 @@ esp_err_t notify_task()
 void check_reminder()
 {
     static int64_t s_reminded_start = 0;
-    if (!time_is_synced()) {
-        return;
+    if (!time_is_synced() || s_emerg.load() != 0) {
+        return;   // під час аварійних / екстрених відключень графік не діє
     }
     PowerState st;
     state_get_power(&st);
@@ -541,6 +637,238 @@ uint8_t detect_changes(const Cache &old, const Cache &fresh)
         }
     }
     return flags;
+}
+
+// Обрізати незавершений UTF-8 символ у кінці (банер міг не влізти в буфер)
+void utf8_trim(char *s)
+{
+    size_t n = strlen(s);
+    size_t i = n;
+    while (i > 0 && (static_cast<uint8_t>(s[i - 1]) & 0xC0) == 0x80) {
+        i--;
+    }
+    if (i > 0) {
+        uint8_t lead = static_cast<uint8_t>(s[i - 1]);
+        size_t need = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+        if (n - (i - 1) < need) {
+            s[i - 1] = '\0';
+        }
+    }
+}
+
+bool has_any(const char *s, const char *const *words)
+{
+    for (; *words; words++) {
+        if (strstr(s, *words)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// «…запроваджені аварійні / екстрені відключення» -> біти; «скасовано» — нічого не діє
+uint8_t classify_banner(const char *s)
+{
+    static const char *const kCancel[] = {"скасов", "Скасов", "СКАСОВ", "відмін", "Відмін", "ВІДМІН", nullptr};
+    static const char *const kAvar[] = {"аварійн", "Аварійн", "АВАРІЙН", nullptr};
+    static const char *const kExtra[] = {"екстрен", "Екстрен", "ЕКСТРЕН", nullptr};
+    if (!s[0] || has_any(s, kCancel)) {
+        return 0;
+    }
+    return (has_any(s, kAvar) ? kSchedEmergAvar : 0) | (has_any(s, kExtra) ? kSchedEmergExtra : 0);
+}
+
+// Банер ДТЕК з дзеркала; сповіщення надсилає update_emerg()
+void process_banner(const char *text)
+{
+    {
+        Lock l;
+        if (strcmp(s_attention, text) != 0) {
+            ESP_LOGI(TAG, "Банер ДТЕК: %s", text[0] ? text : "(немає)");
+        }
+        copy_str(s_attention, sizeof(s_attention), text);
+    }
+    s_banner = classify_banner(text);
+    s_banner_known = true;
+}
+
+// Місця користувача в каналі ДТЕК; під s_mtx
+uint8_t place_mask()
+{
+    if (!s_region[0]) {
+        return 0;
+    }
+    if (!strcmp(s_region, "kyiv")) {
+        return kDtekKyiv;
+    }
+    return s_district ? static_cast<uint8_t>(1u << (s_district - 1)) : kDtekOblast;
+}
+
+// Завантажити й розібрати канал ДТЕК; у разі помилки попередній стан лишається
+bool fetch_channel(uint32_t gen, char *err, size_t err_size)
+{
+    static DtekParser s_parser;   // ~7 КБ — не на стеку
+    uint8_t target;
+    {
+        Lock l;
+        target = place_mask();
+    }
+    DtekState st = s_ch;
+    s_parser.begin(&st, target);
+
+    esp_http_client_config_t c = {};
+    c.url = cfg::kDtekUrl;
+    c.timeout_ms = cfg::kSchedHttpTimeoutMs;
+    c.crt_bundle_attach = esp_crt_bundle_attach;
+    c.buffer_size = 1024;
+    c.buffer_size_tx = 512;
+    esp_http_client_handle_t cl = esp_http_client_init(&c);
+    if (!cl) {
+        snprintf(err, err_size, "мало пам'яті");
+        return false;
+    }
+    bool ok = false;
+    esp_err_t e = esp_http_client_open(cl, 0);
+    if (e != ESP_OK) {
+        snprintf(err, err_size, "немає з'єднання (%s)", esp_err_to_name(e));
+    } else {
+        esp_http_client_fetch_headers(cl);
+        int status = esp_http_client_get_status_code(cl);
+        size_t total = 0;
+        int r = 0;
+        while (status == 200 && total <= cfg::kSchedMaxBytes &&
+               (r = esp_http_client_read(cl, s_chunk, sizeof(s_chunk))) > 0) {
+            s_parser.feed(s_chunk, static_cast<size_t>(r));
+            total += static_cast<size_t>(r);
+        }
+        if (status != 200) {
+            snprintf(err, err_size, "HTTP %d", status);
+        } else if (r < 0 || total > cfg::kSchedMaxBytes || !esp_http_client_is_complete_data_received(cl)) {
+            snprintf(err, err_size, "завантаження обірвалося (%u Б)", (unsigned)total);
+        } else if (s_parser.posts == 0) {
+            snprintf(err, err_size, "на сторінці немає постів");
+        } else {
+            ok = true;
+        }
+    }
+    esp_http_client_close(cl);
+    esp_http_client_cleanup(cl);
+    if (!ok) {
+        return false;
+    }
+    Lock l;
+    if (gen == s_place_gen) {   // інакше розташування змінили — перечитаємо
+        s_ch = st;
+        s_ch_hit = s_parser.hit_id;
+        s_ch_named = s_parser.named_id;
+        copy_str(s_ch_text, sizeof(s_ch_text), s_parser.hit_text);
+    }
+    return true;
+}
+
+// Раз на kDtekRefreshMs (або примусово разом із графіком)
+void channel_poll(uint32_t gen)
+{
+    static int s_fails = 0;
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    if (!s_force.load() && now_ms < s_ch_next_ms) {
+        return;
+    }
+    char err[64] = "";
+    bool ok = false;
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < cfg::kSchedMinFreeBlock) {
+        snprintf(err, sizeof(err), "мало пам'яті для TLS");
+    } else {
+        xSemaphoreTake(g_tls_mutex, portMAX_DELAY);
+        ok = fetch_channel(gen, err, sizeof(err));
+        xSemaphoreGive(g_tls_mutex);
+    }
+    if (ok) {
+        s_fails = 0;
+        ESP_LOGI(TAG, "Канал ДТЕК прочитано, останній пост про відключення у вас: %lu", (unsigned long)s_ch_hit);
+    } else {
+        s_fails++;
+        ESP_LOGW(TAG, "Канал ДТЕК не прочитано: %s", err);
+    }
+    if (ok || s_fails >= cfg::kDtekFailMax) {
+        s_ch_known = true;
+    }
+    {
+        Lock l;
+        copy_str(s_ch_error, sizeof(s_ch_error), err);
+        if (ok) {
+            s_ch_ts = time(nullptr);
+        }
+    }
+    s_ch_next_ms = esp_timer_get_time() / 1000 + (ok ? cfg::kDtekRefreshMs : cfg::kSchedRetryMs);
+}
+
+// Об'єднати банер і канал: зміни — у Telegram
+void update_emerg(uint32_t gen)
+{
+    static uint32_t s_posted = UINT32_MAX;   // останній пост, про який сповістили (MAX — ще не прочитано)
+    static uint32_t s_posted_gen = 0;
+    if (s_posted == UINT32_MAX) {
+        storage_load_emerg_post(&s_posted);
+    }
+    if (s_posted_gen != gen) {   // нове місце — про його пости ще не сповіщали
+        s_posted = 0;
+        s_posted_gen = gen;
+    }
+    const int64_t ts = time(nullptr);
+    uint8_t channel = 0;
+    uint8_t expired = 0;
+    uint8_t old;
+    uint8_t now;
+    bool named_new;
+    uint32_t hit;
+    {
+        Lock l;
+        if (gen != s_place_gen) {
+            return;
+        }
+        uint8_t target = place_mask();
+        for (int k = 0; k < 2; k++) {
+            uint8_t bit = k == 0 ? kSchedEmergAvar : kSchedEmergExtra;
+            for (int i = 0; i < 8; i++) {
+                uint32_t on = (target & (1u << i)) ? s_ch.on_ts[k][i] : 0;
+                if (on) {
+                    (ts - on < cfg::kDtekTtlSec ? channel : expired) |= bit;
+                }
+            }
+        }
+        old = s_emerg.load();
+        now = s_banner | channel;
+        if (!s_banner_known || !s_ch_known) {
+            now |= old;   // скасовуємо, лише коли відомі обидва джерела
+        }
+        s_emerg = now;
+        s_ch_flags = channel;
+        hit = s_ch_hit;
+        named_new = s_district && channel && s_ch_named > s_posted;
+    }
+    for (uint8_t bit : {kSchedEmergAvar, kSchedEmergExtra}) {
+        if ((now ^ old) & bit) {
+            bool on = (now & bit) != 0;
+            bool exp = !on && (expired & bit);
+            ESP_LOGW(TAG, "ДТЕК: %s відключення %s", bit == kSchedEmergAvar ? "аварійні" : "екстрені",
+                     on ? "запроваджено" : exp ? "давно не підтверджено" : "скасовано");
+            schedule_post_emerg_event(exp ? bit | kSchedEmergExpired : bit, on, false);
+        }
+    }
+    if (now != old) {
+        storage_save_emerg(now);
+    }
+    bool started = (now & ~old & channel) != 0;
+    if (!started && named_new) {   // уже діють, але ДТЕК знову написав саме про цей район
+        uint8_t kind = (channel & kSchedEmergExtra) ? kSchedEmergExtra : kSchedEmergAvar;
+        ESP_LOGI(TAG, "Новий пост ДТЕК про район користувача: %lu", (unsigned long)hit);
+        schedule_post_emerg_event(kind | kSchedEmergOngoing, true, false);
+    }
+    if ((started || named_new) && hit > s_posted) {
+        s_posted = hit;
+        storage_save_emerg_post(hit);
+    }
 }
 
 void post_sched_event(TgEventType type, uint8_t flags)
@@ -626,7 +954,7 @@ void check_dst()
     schedule_post_dst_event(cur == 1);
 }
 
-// Тиждень без NTP — сповіщення, повтор раз на kNtpAlertSec. Час синхронізації в NVS раз на добу.
+// Тиждень без NTP — сповіщення (повтор раз на kNtpAlertSec)
 void check_ntp()
 {
     static int64_t s_saved_ts = -1;      // з NVS; -1 — ще не прочитано
@@ -668,7 +996,7 @@ void check_ntp()
     schedule_post_ntp_event(elapsed, last_ts);
 }
 
-// Мало пам'яті kHeapWarnChecks перевірок поспіль — сповіщення, не частіше kHeapAlertRepeatSec.
+// Мало пам'яті кілька перевірок поспіль — сповіщення (не частіше раз на добу)
 void check_heap()
 {
     static int s_low = 0;
@@ -763,6 +1091,7 @@ void sched_task(void *)
 {
     static Cache fresh;
     int64_t next_ms = 0;
+    uint32_t place_seen = 0;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10000));
         check_reminder();
@@ -772,6 +1101,7 @@ void sched_task(void *)
         check_heap();
         check_sched_fetch();
         ping_poll();   // бот Cloudflare (у цій же задачі — не одночасно із завантаженням графіка)
+        ota_poll();    // заплановане оновлення прошивки
         if (!g_have_ip) {
             check_done(false, "немає підключення до Wi-Fi");
             continue;
@@ -781,16 +1111,29 @@ void sched_task(void *)
             continue;
         }
         char group[kSchedGroupLen];
+        char region[kSchedRegionLen];
         uint32_t gen;
         {
             Lock l;
             copy_str(group, sizeof(group), s_group);
+            copy_str(region, sizeof(region), s_region);
             gen = s_gen;
         }
-        if (!group[0]) {
-            check_done(false, "черга не задана");
+        if (!group[0] || !region[0]) {
+            check_done(false, "синхронізацію з графіками ДТЕК вимкнено");
             continue;
         }
+        uint32_t place = s_place_gen.load();
+        if (place != place_seen) {   // нове розташування чи район — джерела перечитуються
+            place_seen = place;
+            Lock l;
+            s_banner = 0;
+            s_banner_known = s_ch_known = false;
+            s_ch_hit = s_ch_named = 0;
+            s_ch_next_ms = next_ms = 0;
+        }
+        channel_poll(place);
+        update_emerg(place);
         int64_t now_ms = esp_timer_get_time() / 1000;
         if (!s_force.exchange(false) && now_ms < next_ms) {
             continue;
@@ -807,7 +1150,7 @@ void sched_task(void *)
         }
         char err[64] = "";
         xSemaphoreTake(g_tls_mutex, portMAX_DELAY);   // не тримаємо два TLS-з'єднання одночасно
-        bool ok = fetch(group, &fresh, err, sizeof(err));
+        bool ok = fetch(region, group, &fresh, err, sizeof(err));
         xSemaphoreGive(g_tls_mutex);
 
         bool save = false;
@@ -842,6 +1185,9 @@ void sched_task(void *)
                 ESP_LOGI(TAG, "Графік черги змінився (прапорці 0x%x) — сповіщення в Telegram", changes);
                 post_sched_event(TgEventType::SchedUpdate, changes);
             }
+            utf8_trim(s_sax.attention);
+            process_banner(s_sax.attention);
+            update_emerg(place);
         } else {
             ESP_LOGW(TAG, "Графік черги %s не завантажено: %s", group, err);
         }
@@ -855,6 +1201,72 @@ void sched_task(void *)
 }
 
 } // namespace
+
+uint8_t schedule_emergency() { return s_emerg.load(); }
+
+void schedule_attention(char *buf, size_t size)
+{
+    Lock l;
+    copy_str(buf, size, s_attention);
+}
+
+uint32_t schedule_emerg_text(uint8_t kind, char *buf, size_t size)
+{
+    Lock l;
+    bool ch = (s_ch_flags & kind) && s_ch_text[0];
+    copy_str(buf, size, ch ? s_ch_text : s_attention);
+    return ch ? s_ch_hit : 0;
+}
+
+int64_t schedule_channel_info(char *err, size_t size)
+{
+    Lock l;
+    copy_str(err, size, s_ch_error);
+    return s_ch_ts;
+}
+
+uint8_t schedule_district()
+{
+    Lock l;
+    return s_district;
+}
+
+esp_err_t schedule_set_district(int n)
+{
+    if (n < 0 || n > kDtekDistricts) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    {
+        Lock l;
+        if (s_district == n) {
+            return ESP_OK;
+        }
+        s_district = static_cast<uint8_t>(n);
+        s_place_gen++;
+        s_emerg = 0;
+        s_ch_flags = 0;
+        s_ch_text[0] = '\0';
+    }
+    storage_save_emerg(0);
+    storage_save_emerg_post(0);
+    esp_err_t err = storage_save_sched_district(static_cast<uint8_t>(n));
+    ESP_LOGW(TAG, "Район: %s", n ? dtek_district_name(n) : "не вибрано");
+    notify_task();
+    return err;
+}
+
+void schedule_post_emerg_event(uint8_t kind, bool on, bool test)
+{
+    TgEvent ev = {};
+    ev.type = on ? TgEventType::EmergOn : TgEventType::EmergOff;
+    ev.lost_boot_mono_us = -1;
+    ev.ts = time(nullptr);
+    ev.mono_us = esp_timer_get_time();
+    ev.off_mono_us = -1;
+    ev.sched_flags = kind;
+    ev.sched_possible = test;   // тест: текст банера — зразок
+    telegram_post(ev);
+}
 
 void schedule_post_dst_event(bool summer)
 {
@@ -920,13 +1332,34 @@ void schedule_init()
     s_mtx = xSemaphoreCreateMutex();
     configASSERT(s_mtx);
     clear_cache(&s_cache);
+    char reg[kSchedRegionLen];
+    if (storage_load_sched_region(reg, sizeof(reg)) != ESP_OK || (strcmp(reg, "off") && !schedule_region_valid(reg))) {
+        copy_str(reg, sizeof(reg), cfg::kSchedDefaultRegion);   // старі налаштування — Київська область
+    }
+    copy_str(s_region, sizeof(s_region), strcmp(reg, "off") ? reg : "");
     storage_load_sched_group(s_group, sizeof(s_group));
+    storage_load_sched_district(&s_district);
+    if (s_district > kDtekDistricts) {
+        s_district = 0;
+    }
+    uint8_t em = 0;
+    storage_load_emerg(&em);
+    s_emerg = em & (kSchedEmergAvar | kSchedEmergExtra);
+    if (em) {
+        ESP_LOGW(TAG, "Діють надзвичайні відключення за оголошенням ДТЕК (0x%x)", em);
+    }
+    if (!s_region[0]) {
+        s_group[0] = '\0';   // синхронізацію вимкнено: збережена черга лишається в NVS
+        s_emerg = 0;
+        ESP_LOGI(TAG, "Синхронізацію з графіками ДТЕК вимкнено");
+        return;
+    }
     if (!schedule_group_valid(s_group)) {
         copy_str(s_group, sizeof(s_group), cfg::kSchedDefaultGroup);
     }
     static Cache loaded;
     if (storage_load_sched_cache(&loaded, sizeof(loaded)) == ESP_OK && loaded.version == kCacheVersion &&
-        !strcmp(loaded.group, s_group)) {
+        !strcmp(loaded.group, s_group) && !strcmp(loaded.region, s_region)) {
         s_cache = loaded;
         ESP_LOGI(TAG, "Черга %s, збережений графік від %s", s_group, s_cache.src_update);
     } else {
@@ -959,9 +1392,82 @@ void schedule_wake()
     }
 }
 
+bool schedule_region_valid(const char *r)
+{
+    return r && (!strcmp(r, "kyiv") || !strcmp(r, "kyiv-region"));
+}
+
+const char *schedule_region_name(const char *r)
+{
+    return !strcmp(r, "kyiv") ? "Київ" : !strcmp(r, "kyiv-region") ? "Київська область" : "вимкнено";
+}
+
+int schedule_group_max(const char *r) { return !strcmp(r, "kyiv") ? 60 : 6; }
+
+// "N.M": Київська область — N 1…6, M 1…2; Київ — N 1…60, M 1…2
+static bool group_valid_for(const char *region, const char *g)
+{
+    if (!g || !schedule_region_valid(region)) {
+        return false;
+    }
+    char *end = nullptr;
+    long n = strtol(g, &end, 10);
+    return end != g && end[0] == '.' && (end[1] == '1' || end[1] == '2') && end[2] == '\0' && n >= 1 &&
+           n <= schedule_group_max(region) && g[0] != '0' && g[0] != '+' && g[0] != '-' && g[0] != ' ';
+}
+
 bool schedule_group_valid(const char *g)
 {
-    return g && strlen(g) == 3 && g[0] >= '1' && g[0] <= '6' && g[1] == '.' && (g[2] == '1' || g[2] == '2');
+    char r[kSchedRegionLen];
+    {
+        Lock l;
+        copy_str(r, sizeof(r), s_region);
+    }
+    return group_valid_for(r, g);
+}
+
+// Вимкнути ("" / "off") або вибрати розташування; при зміні старий графік видаляється
+esp_err_t schedule_set_region(const char *region)
+{
+    bool off = !region || !region[0] || !strcmp(region, "off");
+    if (!off && !schedule_region_valid(region)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    char group[kSchedGroupLen] = "";
+    if (!off) {
+        storage_load_sched_group(group, sizeof(group));
+        if (!group_valid_for(region, group)) {
+            copy_str(group, sizeof(group), cfg::kSchedDefaultGroup);
+            storage_save_sched_group(group);
+        }
+    }
+    {
+        Lock l;
+        if (!strcmp(s_region, off ? "" : region)) {
+            return ESP_OK;
+        }
+        copy_str(s_region, sizeof(s_region), off ? "" : region);
+        copy_str(s_group, sizeof(s_group), group);
+        s_gen++;
+        clear_cache(&s_cache);
+        s_error[0] = '\0';
+        s_attention[0] = '\0';
+        s_place_gen++;
+        s_emerg = 0;   // для нового місця — з нуля
+        s_ch_flags = 0;
+        s_ch_text[0] = '\0';
+    }
+    storage_save_emerg(0);
+    storage_save_emerg_post(0);
+    esp_err_t err = storage_save_sched_region(off ? "off" : region);
+    storage_clear_sched_cache();
+    if (off) {
+        ESP_LOGW(TAG, "Синхронізацію з графіками ДТЕК вимкнено");
+    } else {
+        ESP_LOGW(TAG, "Розташування: %s, черга %s — завантажуємо графік", schedule_region_name(region), group);
+    }
+    notify_task();
+    return err;
 }
 
 esp_err_t schedule_set_group(const char *group)
@@ -992,6 +1498,7 @@ void schedule_get_info(SchedInfo *out)
 {
     Lock l;
     memset(out, 0, sizeof(*out));
+    copy_str(out->region, sizeof(out->region), s_region);
     copy_str(out->group, sizeof(out->group), s_group);
     out->fetched_ts = s_cache.fetched_ts;
     copy_str(out->src_update, sizeof(out->src_update), s_cache.src_update);

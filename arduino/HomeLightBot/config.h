@@ -6,19 +6,28 @@
 
 #include "driver/gpio.h"
 
+// Версія — макросом, щоб вбудувати її в мітку прошивки для оновлення через веб-інтерфейс
+#define HLB_FW_VERSION "2.0.1"
+
 namespace cfg {
 
 // ---------------- Версія ----------------
-constexpr const char *kFwVersion = "2.0.0";
+constexpr const char *kFwVersion = HLB_FW_VERSION;
+
+// ---------------- Оновлення прошивки (OTA) ----------------
+constexpr uint32_t kOtaPauseSec = 15 * 60;        // пауза бота на час оновлення (знімається після запуску)
+constexpr uint32_t kOtaNotifyWaitMs = 20000;      // скільки чекати, поки Telegram надішле «Оновлення…»
+constexpr uint32_t kOtaMaxScheduleSec = 30 * 24 * 3600;
+constexpr uint32_t kOtaVerifySec = 60;           // нова прошивка має пропрацювати стільки без збою, інакше — відкат
 
 // ---------------- Піни ----------------
-constexpr int kPowerSensePin = 3;             // АЦП1, дільник 10k/20k від USB-блока (як у v1.6)
+constexpr int kPowerSensePin = 3;             // АЦП1, дільник 10k/20k від USB-блока
 constexpr gpio_num_t kBootButtonPin = GPIO_NUM_9;
 constexpr gpio_num_t kLedPin = GPIO_NUM_8;    // синій світлодіод SuperMini, активний низький рівень
 constexpr bool kLedActiveLow = true;
 
 // ---------------- Детекція живлення ----------------
-constexpr int kPowerThresholdRaw = 3000;      // поріг з v1.6: сире значення >= 3000 — світло є
+constexpr int kPowerThresholdRaw = 3000;      // АЦП >= 3000 — світло є
 constexpr uint32_t kPowerSampleMs = 200;      // період зчитування АЦП
 constexpr uint8_t kDebounceSamples = 3;       // однакових зчитувань поспіль для зміни стану
 constexpr int kMinValidYear = 2024;           // рік, з якого час вважається синхронізованим
@@ -68,20 +77,30 @@ constexpr size_t kTgPinMinLen = 4;
 constexpr size_t kTgPinMaxLen = 8;
 constexpr uint32_t kTgPinTtlSec = 120;          // скільки чекати на введення PIN
 constexpr int kTgPinMaxFails = 3;               // невірних спроб до блокування
-constexpr uint32_t kTgPinLockSec = 15 * 60;     // блокування після kTgPinMaxFails
+constexpr uint32_t kTgPinLockSec = 30 * 60;     // блокування адмін-команд після kTgPinMaxFails
+// Захист від спаму: забагато команд за хвилину — блокування на 30 хв
+constexpr int kTgSpamLimit = 10;
+constexpr uint32_t kTgSpamWindowSec = 60;
+constexpr uint32_t kTgSpamBlockSec = 30 * 60;
 constexpr uint32_t kSessionTtlSec = 24 * 3600;
 constexpr size_t kMaxSessions = 3;
 constexpr const char *kSessionCookie = "lw_sid";
 
 // ---------------- Графік відключень ДТЕК ----------------
-// Графік — з дзеркала https://github.com/Baskerville42/outage-data-ua (сайт ДТЕК закритий антиботом).
-// kyiv-region — ДТЕК Київські регіональні електромережі.
+// Графік — з дзеркала github.com/Baskerville42/outage-data-ua (сайт ДТЕК блокує ботів)
 constexpr const char *kSchedHost = "raw.githubusercontent.com";   // для діагностики DNS
-constexpr const char *kSchedUrl =
-    "https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/kyiv-region.json";
+// Адреса: kSchedUrlBase + регіон + ".json" (kyiv: черги 1.1…60.1, kyiv-region: 1.1…6.2)
+constexpr const char *kSchedUrlBase = "https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/";
+constexpr const char *kSchedDefaultRegion = "kyiv-region";   // якщо розташування ще не вибрано
 constexpr const char *kSchedDefaultGroup = "6.1";      // якщо черга ще не задана у веб-інтерфейсі
 constexpr uint32_t kSchedRefreshMs = 30 * 60 * 1000;   // оновлення графіка
 constexpr uint32_t kSchedRetryMs = 5 * 60 * 1000;      // повтор після помилки
+// Telegram-канал ДТЕК — друге джерело про аварійні / екстрені відключення
+constexpr const char *kDtekUrl = "https://t.me/s/dtek_ua";
+constexpr const char *kDtekPostUrl = "https://t.me/dtek_ua/";
+constexpr uint32_t kDtekRefreshMs = 10 * 60 * 1000;
+constexpr int64_t kDtekTtlSec = 36 * 3600;   // скасування публікують не завжди: без нових постів — не діє
+constexpr int kDtekFailMax = 6;              // після стількох помилок поспіль не чекаємо на канал
 constexpr int kSchedHttpTimeoutMs = 15000;
 constexpr size_t kSchedMaxBytes = 512 * 1024;          // захист від нескінченної відповіді
 constexpr size_t kSchedMinFreeBlock = 24 * 1024;       // мінімум суцільної пам'яті для TLS
@@ -136,7 +155,7 @@ constexpr int64_t kHeapAlertRepeatSec = 24 * 3600;     // не частіше р
 
 // ---------------- NVS ----------------
 constexpr const char *kNvsNamespace = "lw";
-// Бот Cloudflare (cloudflare_algoritm.md). Безкоштовний KV — 1000 записів на добу: пінг не частіше раз на 2 хв.
+// Бот Cloudflare (cloudflare_algoritm.md). Ліміт KV — 1000 записів/добу, тож пінг не частіше 2 хв
 constexpr uint32_t kPingIntervalDefaultMs = 5 * 60 * 1000;   // пінг за замовчуванням (змінюється у веб-інтерфейсі)
 constexpr uint32_t kPingIntervalMinMs = 2 * 60 * 1000;       // ліміт KV: 1000 записів на добу
 constexpr uint32_t kPingIntervalMaxMs = 30 * 60 * 1000;      // Worker сповіщає після 60 хв без пінгу

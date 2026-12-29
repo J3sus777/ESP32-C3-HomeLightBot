@@ -19,12 +19,18 @@ enum class TgEventType : uint8_t {
     CfLost,        // ⚠️ Telegram працює, а пінг бота Cloudflare — ні
     CfRestored,    // ✅ пінг бота Cloudflare відновився (після CfLost)
     LoginFail,     // 🚨 невдалі спроби входу у веб-інтерфейс
+    EmergOn,       // 🚨/⚡ ДТЕК запровадив аварійні / екстрені відключення (sched_flags — який вид)
+    EmergOff,      // ✅ ДТЕК скасував аварійні / екстрені відключення
+    OtaScheduled,  // 🗓 заплановано оновлення прошивки (sched_start — коли)
+    OtaCancel,     // ❎ заплановане оновлення скасовано
+    OtaStart,      // 🔄 оновлення почалося: бот на паузі, плата перезапускається
+    OtaDone,       // ✅/⚠️ після перезапуску: sched_flags 1 — успішно; sched_possible — зняти паузу
 };
 
 struct TgEvent {
     TgEventType type;
     bool startup_power_on;  // для Startup: стан мережі під час запуску
-    bool deferred;          // мережі не було / надсилання не вдалося — додати примітку v1.6
+    bool deferred;          // надіслано із запізненням — додати примітку
     uint8_t sent_mask;      // біт 0 — chat_id, біт 1 — group_id (щоб не дублювати при повторі)
     int64_t ts;             // Unix-час події (0 — невідомо)
     int64_t mono_us;        // esp_timer події
@@ -47,6 +53,7 @@ struct TgEvent {
     uint32_t mem_block;
     uint32_t mem_min;
     char ip[16];            // LoginFail: IP пристрою, з якого вводили пароль
+    bool owner_only;   // лише власнику (оновлення прошивки, коли бот уже на паузі)
 };
 
 enum class TgTestResult : int { None = 0, Pending = 1, Ok = 2, Fail = 3 };
@@ -60,3 +67,11 @@ TgTestResult telegram_test_result();
 void telegram_request_check();
 TgTestResult telegram_check_result(char *text, size_t size);
 void telegram_notify_settings_changed();
+
+// Пауза (/pause): сповіщення не надсилаються. 0 — немає паузи, INT64_MAX — до /resume
+int64_t telegram_pause_until();
+bool telegram_paused();   // пауза діє зараз (статистика відключень заморожена)
+// Пауза на час оновлення прошивки (без повідомлення). false — бот уже був на паузі
+bool telegram_pause_for_update(int64_t until);
+bool telegram_idle();     // черга сповіщень порожня
+void telegram_request_resume();   // зняти паузу (Serial Monitor)

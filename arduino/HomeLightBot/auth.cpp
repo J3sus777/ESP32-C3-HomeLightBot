@@ -349,8 +349,11 @@ bool auth_pin_locked(uint32_t *lock_left_s)
     return true;
 }
 
-AuthResult auth_check_pin(const char *pin, int *left_tries, uint32_t *lock_left_s)
+AuthResult auth_check_pin(const char *pin, int *left_tries, uint32_t *lock_left_s, bool *just_locked)
 {
+    if (just_locked) {
+        *just_locked = false;
+    }
     if (auth_pin_locked(lock_left_s)) {
         return AuthResult::Locked;
     }
@@ -375,6 +378,9 @@ AuthResult auth_check_pin(const char *pin, int *left_tries, uint32_t *lock_left_
                  (unsigned)(cfg::kTgPinLockSec / 60));
         if (lock_left_s) {
             *lock_left_s = cfg::kTgPinLockSec;
+        }
+        if (just_locked) {
+            *just_locked = true;
         }
         return AuthResult::Locked;
     }
