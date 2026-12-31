@@ -376,7 +376,7 @@ static void test_status()
     run("/status", d29(18, 58));
     check_eq("питаємо PIN-код", sent(kOwner, d29(18, 33), d29(18, 33, 15)), "🔐 Стан плати\nНадішліть PIN-код, є 2 хв. Передумали — /cancel");
     check_eq("/status", sent(kOwner, d29(18, 33, 20), d29(18, 34)),
-             "📟 Стан системи\n\n⚡ Світло та графік\n📍 Регіон: Київська область\n🔢 Черга: 6.1\n📊 Відключень: 1 за місяць, 1 всього\n\n"
+             "📟 Стан системи\n📍 Регіон: Київська область\n\n⚡ Світло та графік\n🔴 Світло відсутнє\n🔢 Черга: 6.1\n📊 Відключень: 1 за місяць, 1 всього\n\n"
              "🌐 Зв'язок\n📶 Wi-Fi: -73 dBm (в межах норми)\n" +
              sent(kOwner, d29(18, 33, 20), d29(18, 34)).substr(sent(kOwner, d29(18, 33, 20), d29(18, 34)).find("🛡"),
                  sent(kOwner, d29(18, 33, 20), d29(18, 34)).find("💬") - sent(kOwner, d29(18, 33, 20), d29(18, 34)).find("🛡")) +
@@ -487,7 +487,38 @@ static void test_status()
     run("Київ", d29(12, 20));
     check("Київ: черги", has(sent(kOwner, d29(12, 11), d29(12, 12)), "60.1") && has(sent(kOwner, d29(12, 13), d29(12, 14)), "✅ Ваша черга тепер 51.1"));
     check("на паузі", has(sent(kOwner, d29(12, 15)), "⏸ На паузі, поки не знімете\n📟 Стан системи") &&
-          has(sent(kOwner, d29(12, 15)), "Регіон: Київ\n🔢 Черга: 51.1") && count("sendMessage", "▶️ Зняти паузу") == 1);
+          has(sent(kOwner, d29(12, 15)), "Регіон: Київ\n\n⚡ Світло та графік\n🟢 Світло присутнє\n🔢 Черга: 51.1") && count("sendMessage", "▶️ Зняти паузу") == 1);
+
+    const uint8_t bucha = 4;
+    for (int bad = 0; bad < 2; bad++) {   // район і кнопки перевірки зв'язку
+        world(d29(12, 0));
+        sim_nvs_put("sched_dist", &bucha, 1);
+        if (bad) {
+            sim_nvs_put("ping_url", "https://down.example.com", 25);
+        }
+        press_at(d29(12, 10), kOwner, "m:t");
+        say_at(d29(12, 10, 10), kOwner, "4321");
+        press_at(d29(12, 12), kOwner, "m:d");
+        say_at(d29(12, 13), kOwner, "/status");
+        run("перевірка зв'язку", d29(12, 15));
+        check("тест питає PIN-код", has(sent(kOwner, d29(12, 10), d29(12, 10, 9)), "🔐 Cloudflare тест"));
+        check_eq("Cloudflare тест", sent(kOwner, d29(12, 10, 10), d29(12, 11)),
+                 bad ? "Перевіряю зв'язок…|🛡 Cloudflare тест\n❌ Немає зв'язку: Worker відповів HTTP 503"
+                     : "Перевіряю зв'язок…|🛡 Cloudflare тест\n✅ Зв'язок є");
+        check_eq("ДТЕК тест", sent(kOwner, d29(12, 12), d29(12, 12, 50)),
+                 "🗓 ДТЕК тест\n✅ Зв'язок є: графік черги 6.1 завантажено з дзеркала (ДТЕК оновив: 29.12.2026 00:01)");
+        check("район", has(sent(kOwner, d29(12, 13)), "📟 Стан системи\n📍 Регіон: Київська область\n🏘 Район: Бучанський\n\n⚡"));
+        check("кнопки тестів", count("sendMessage", "\"callback_data\":\"m:t\"") == 1 && count("sendMessage", "\"callback_data\":\"m:d\"") == 1);
+    }
+    world(d29(12, 0));   // нема чого перевіряти
+    sim_nvs_put("ping_url", "", 1);
+    sim_nvs_put("sched_grp", "", 1);
+    say_at(d29(12, 10), kOwner, "/status");
+    say_at(d29(12, 10, 10), kOwner, "4321");
+    press_at(d29(12, 11), kOwner, "m:t");
+    press_at(d29(12, 12), kOwner, "m:d");
+    run("тести без налаштувань", d29(12, 15));
+    check("підказки", count("answerCallbackQuery", "Cloudflare не налаштовано") == 1 && count("answerCallbackQuery", "Спочатку виберіть чергу") == 1);
 
     static const char *const kGroupStates[][3] = {
         {"member", "1", "працює, у групі бот — звичайний учасник"}, {"member", "", "працює, у групі не бачить запитання „Світло?“"},

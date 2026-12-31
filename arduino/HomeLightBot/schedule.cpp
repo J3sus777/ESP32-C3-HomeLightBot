@@ -1134,7 +1134,9 @@ void sched_task(void *)
             update_emerg(place);
         }
         if (ok) {
-            check_done(true, "графік черги %s завантажено з дзеркала (ДТЕК оновив: %s)", group, fresh.src_update);
+            const bool upd = fresh.src_update[0] != '\0';   // дзеркало не завжди пише, коли ДТЕК оновив графік
+            check_done(true, "графік черги %s завантажено з дзеркала%s%s%s", group, upd ? " (ДТЕК оновив: " : "",
+                       fresh.src_update, upd ? ")" : "");
         } else {
             check_done(false, "%s", err);
         }

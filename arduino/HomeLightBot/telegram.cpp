@@ -1387,6 +1387,9 @@ static cJSON *status_keyboard()
         add_btn(row, "⏸ Пауза", "m:p");
     }
     add_btn(row, "🔄 Перезавантаження", "m:b");
+    row = add_row(rows);
+    add_btn(row, "🛡 Cloudflare тест", "m:t");
+    add_btn(row, "🗓 ДТЕК тест", "m:d");
     add_btn(add_row(rows), "🗑 Очистити статистику", "m:c");
     return m;
 }
@@ -1474,10 +1477,16 @@ static void build_status_reply()
     }
     SchedInfo si;
     schedule_get_info(&si);
-    append(s_msg, sizeof(s_msg), "📟 <b>Стан системи</b>\n\n⚡ <b>Світло та графік</b>\n📍 Регіон: %s\n🔢 Черга: %s\n📊 Відключень: ",
-           si.region[0] ? schedule_region_name(si.region) : "не вибрано", si.group[0] ? si.group : "не вибрано");
+    append(s_msg, sizeof(s_msg), "📟 <b>Стан системи</b>\n📍 Регіон: %s",
+           si.region[0] ? schedule_region_name(si.region) : "не вибрано");
+    const int district = schedule_district();
+    if (district && !strcmp(si.region, "kyiv-region")) {   // райони є лише в області
+        append(s_msg, sizeof(s_msg), "\n🏘 Район: %s", dtek_district_name(district));
+    }
     PowerState st;
     state_get_power(&st);
+    append(s_msg, sizeof(s_msg), "\n\n⚡ <b>Світло та графік</b>\n%s %s\n🔢 Черга: %s\n📊 Відключень: ",
+           st.power_on ? "🟢" : "🔴", st.power_on ? kLightOn : kLightOff, si.group[0] ? si.group : "не вибрано");
     PowerLogInfo li;
     power_log_info(&li);
     if (li.month || st.stats.outage_cnt) {
@@ -1517,6 +1526,70 @@ static void build_status_reply()
     append(s_msg, sizeof(s_msg), "\n⏱️ Працює: %s", t);
 }
 
+// Кнопки «Cloudflare тест» і «ДТЕК тест»: ті самі перевірки, що у веб-інтерфейсі. Їх виконує задача графіка,
+// а результат надсилаємо, щойно він буде
+static int64_t s_cf_until_ms = 0;   // 0 — не чекаємо
+static int64_t s_cf_seen_us;        // остання спроба пінгу на момент натискання
+static int64_t s_dtek_until_ms = 0;
+
+static void start_cf_test(const Incoming &in)
+{
+    PingInfo pi;
+    ping_get_info(&pi);
+    if (!pi.enabled) {
+        note(in, "Cloudflare не налаштовано: веб-інтерфейс → «Налаштування синхронізації»");
+        return;
+    }
+    note(in, "Перевіряю зв'язок…");
+    if (!s_cf_until_ms) {
+        s_cf_seen_us = pi.last_try_mono_us;
+        s_cf_until_ms = mono_ms() + cfg::kTgLinkTestMs;
+        ping_request_now();
+    }
+}
+
+static void start_dtek_test(const Incoming &in, const SchedInfo &si)
+{
+    if (!si.group[0]) {
+        note(in, "Спочатку виберіть чергу");
+        return;
+    }
+    note(in, "Перевіряю зв'язок…");
+    if (!s_dtek_until_ms) {
+        s_dtek_until_ms = mono_ms() + cfg::kTgLinkTestMs;
+        schedule_request_check();
+    }
+}
+
+static void poll_link_tests()
+{
+    if (s_cf_until_ms) {
+        PingInfo pi;
+        ping_get_info(&pi);
+        const bool done = pi.last_try_mono_us != s_cf_seen_us;
+        if (done || mono_ms() > s_cf_until_ms) {
+            s_cf_until_ms = 0;
+            if (done && pi.last_ok) {
+                copy_str(s_msg, sizeof(s_msg), "🛡 <b>Cloudflare тест</b>\n✅ Зв'язок є");
+            } else {
+                snprintf(s_msg, sizeof(s_msg), "🛡 <b>Cloudflare тест</b>\n❌ Немає зв'язку: %s",
+                         done ? pi.error : "перевірка не завершилася вчасно");
+            }
+            send_text(s_tg.chat_id, s_msg);
+        }
+    }
+    if (s_dtek_until_ms) {
+        char text[160];
+        const int st = schedule_check_result(text, sizeof(text));
+        if (st >= 2 || mono_ms() > s_dtek_until_ms) {
+            s_dtek_until_ms = 0;
+            snprintf(s_msg, sizeof(s_msg), "🗓 <b>ДТЕК тест</b>\n%s: %s", st == 2 ? "✅ Зв'язок є" : "❌ Немає зв'язку",
+                     st >= 2 ? text : "перевірка не завершилася вчасно");
+            send_text(s_tg.chat_id, s_msg);
+        }
+    }
+}
+
 // Для чого питаємо PIN-код: arg — дані кнопки, "" — /status
 static const char *action_name(const char *arg)
 {
@@ -1528,6 +1601,8 @@ static const char *action_name(const char *arg)
     case 'u': return "Зняти паузу";
     case 'b': return "Перезавантаження плати";
     case 'c': return "Очищення статистики";
+    case 't': return "Cloudflare тест";
+    case 'd': return "ДТЕК тест";
     default: return "Стан плати";
     }
 }
@@ -1705,6 +1780,12 @@ static void run_button(const Incoming &in)
     case 'b':
         ack(in);
         send_text(in.chat_id, "Перезавантажити плату?", confirm_keyboard("b:y", "b:n"));
+        return;
+    case 't':
+        start_cf_test(in);
+        return;
+    case 'd':
+        start_dtek_test(in, si);
         return;
     case 'c':
         ack(in);
@@ -2090,6 +2171,7 @@ static void telegram_task(void *)
             state_get_telegram(&s_tg);
             s_offset_synced = false;
             access_drop();
+            s_cf_until_ms = s_dtek_until_ms = 0;   // власник міг змінитися
             s_bot_name[0] = '\0';   // токен міг змінитися — username перечитаємо
             idle_logged = false;
             xSemaphoreTake(g_tls_mutex, portMAX_DELAY);
@@ -2176,6 +2258,8 @@ static void telegram_task(void *)
         if (s_check_req.exchange(false)) {
             do_check();
         }
+
+        poll_link_tests();
 
         // 3) Команди бота
         if (now >= next_poll_ms) {

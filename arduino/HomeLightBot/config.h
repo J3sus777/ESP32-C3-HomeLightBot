@@ -44,6 +44,7 @@ constexpr const char *kTgHost = "https://api.telegram.org";
 constexpr uint32_t kTgPollMs = 5000;              // опитування команд
 constexpr uint32_t kTgPollLowHeapMs = 30000;      // опитування команд при нестачі пам'яті
 constexpr uint32_t kTgRetryMs = 30000;            // повтор невдалого надсилання
+constexpr int64_t kTgLinkTestMs = 60000;          // «Cloudflare тест», «ДТЕК тест»: скільки чекати на результат
 constexpr int kTgHttpTimeoutMs = 15000;           // коротший дає дублі на слабкому інтернеті
 constexpr size_t kTgRxBufSize = 4096;             // буфер відповіді getUpdates
 constexpr size_t kTgTxBufSize = 2560;             // буфер тіла JSON sendMessage (текст + екранування)
