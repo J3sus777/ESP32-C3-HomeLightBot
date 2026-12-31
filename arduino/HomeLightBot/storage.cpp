@@ -618,6 +618,23 @@ esp_err_t storage_erase(const char *key)
     return nvs_commit(s.h());
 }
 
+esp_err_t storage_clear_settings()
+{
+    static const char *const kKeys[] = {
+        kKeyToken, kKeyChat, kKeyGroup, kKeyPwHash, kKeyPwSalt, kKeyPinHash, kKeyPinSalt,
+        kKeyWifiSsid, kKeyWifiPass, kKeyApPass, kKeyPingUrl, kKeyPingKey, kKeyPingInt,
+        kKeySchedReg, kKeySchedGrp, kKeySchedDist, kKeySchedData, kKeySchedDaily, kKeySchedOk,
+        kKeyEmerg, kKeyEmergPost, kKeyPause, "sched_remind", "ota_sched", "ota_pause"};
+    NvsSession s(NVS_READWRITE);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    for (const char *k : kKeys) {
+        nvs_erase_key(s.h(), k);
+    }
+    return nvs_commit(s.h());
+}
+
 esp_err_t storage_load_emerg(uint8_t *flags)
 {
     *flags = 0;

@@ -32,7 +32,7 @@ g++ -fsanitize=undefined -o "$OUT/scenarios" "$OUT"/o/*.o
 
 pids=""
 for t in power_log sched_calc "scenarios alerts" "scenarios offline" "scenarios restart" "scenarios pause" \
-         "scenarios status" "scenarios group"; do
+         "scenarios status" "scenarios group" "scenarios button"; do
     "$OUT"/$t & pids="$pids $!"
 done
 rc=0

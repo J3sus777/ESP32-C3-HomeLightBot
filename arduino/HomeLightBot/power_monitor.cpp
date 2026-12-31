@@ -496,49 +496,30 @@ static void set_led(bool on)
     gpio_set_level(cfg::kLedPin, (on ^ cfg::kLedActiveLow) ? 1 : 0);
 }
 
-// Кнопка BOOT (дія після відпускання): 1–4 с — точка доступу; 5–9 с — settings_reset;
-// 10 с+ — забути Wi-Fi і перезапуститися.
+// Кнопка BOOT: утримання 10 с — скинути всі налаштування. Світлодіод блимає — уже скинуто; після
+// відпускання плата перезапускається й вмикає точку доступу зі стандартним паролем.
+// Перезапуск саме після відпускання: GPIO9 під час запуску вибирає режим завантаження.
 static void button_poll()
 {
     static uint32_t held_ms = 0;
     static uint32_t blink = 0;
-    bool pressed = gpio_get_level(cfg::kBootButtonPin) == 0;
+    const bool pressed = gpio_get_level(cfg::kBootButtonPin) == 0;
 
     if (pressed) {
-        held_ms += cfg::kPowerSampleMs;
-        uint32_t n = held_ms / cfg::kPowerSampleMs;
-        if (held_ms == cfg::kApHoldMs) {
-            ESP_LOGW(TAG, "BOOT: відпустіть — увімкнеться точка доступу. 5 с — скидання Telegram і пароля, "
-                          "10 с — забути Wi-Fi");
-        } else if (held_ms == cfg::kResetSettingsHoldMs) {
-            ESP_LOGW(TAG, "BOOT 5 с: відпустіть — буде скинуто Telegram, пароль веб-інтерфейсу і пароль "
-                          "точки доступу (до стандартного)");
-        } else if (held_ms == cfg::kResetWifiHoldMs) {
-            ESP_LOGW(TAG, "BOOT 10 с: відпустіть — плата забуде мережу Wi-Fi і перезавантажиться");
-        }
-        if (held_ms >= cfg::kResetWifiHoldMs) {
-            set_led(n % 2);          // швидке блимання
-        } else if (held_ms >= cfg::kResetSettingsHoldMs) {
-            set_led((n / 3) % 2);    // повільне блимання
-        } else if (held_ms >= cfg::kApHoldMs) {
-            set_led(true);
+        if (held_ms < cfg::kResetHoldMs) {
+            held_ms += cfg::kPowerSampleMs;
+            if (held_ms >= cfg::kResetHoldMs) {
+                ESP_LOGW(TAG, "BOOT 10 с: налаштування скинуто, відпустіть кнопку — плата перезапуститься");
+                storage_clear_settings();
+            }
+        } else {
+            set_led(++blink % 2);
         }
         return;
     }
-
-    if (held_ms >= cfg::kResetWifiHoldMs) {
-        ESP_LOGW(TAG, "Мережу Wi-Fi забуто — перезавантаження, після нього увімкнеться точка доступу");
-        net_clear_credentials();
-        vTaskDelay(pdMS_TO_TICKS(300));
+    if (held_ms >= cfg::kResetHoldMs) {
+        storage_clear_settings();   // поки кнопку тримали, інші задачі могли щось записати
         esp_restart();
-    } else if (held_ms >= cfg::kApHoldMs && held_ms < cfg::kResetSettingsHoldMs) {
-        net_request_ap(true);
-    }
-    if (held_ms >= cfg::kResetSettingsHoldMs && held_ms < cfg::kResetWifiHoldMs) {
-        app_reset_settings();
-    }
-    if (held_ms > 0) {
-        set_led(false);
     }
     held_ms = 0;
 

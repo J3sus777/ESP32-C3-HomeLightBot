@@ -101,6 +101,7 @@ esp_err_t storage_set_i64(const char *key, int64_t v);
 esp_err_t storage_get_str(const char *key, char *buf, size_t size);
 esp_err_t storage_set_str(const char *key, const char *v);
 esp_err_t storage_erase(const char *key);
+esp_err_t storage_clear_settings();   // усі налаштування; статистика й журнал відключень лишаються
 esp_err_t storage_load_emerg(uint8_t *flags);
 esp_err_t storage_save_emerg(uint8_t flags);
 // Останній пост каналу ДТЕК, про який уже сповістили

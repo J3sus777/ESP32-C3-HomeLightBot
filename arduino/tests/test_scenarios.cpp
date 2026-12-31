@@ -597,12 +597,61 @@ static void test_group()
     check_eq("без черги", sent(kGroup, d29(12, 10)), "🟢 Світло присутнє\n🕐 Час увімкнення: 12:00 (10 хв)\n📊 Сьогодні не вимикали\n\nОберіть чергу. Відкрийте /status");
 }
 
+static uint32_t nvs_len(const char *key)
+{
+    for (size_t i = 0; i < W->nvs_n; i++) {
+        if (!strcmp(W->nvs[i].key, key)) return W->nvs[i].len;
+    }
+    return 0;
+}
+
+static void hold_boot(int64_t from, int seconds)
+{
+    sim_at(from, [] { W->led_flips = 0; W->btn = true; });
+    sim_at(from + seconds, [] { W->btn = false; });
+}
+
+static void test_button()
+{
+    world(d29(12, 0));
+    power_at(d29(12, 5), false);
+    power_at(d29(12, 8), true);
+    hold_boot(d29(12, 10), 2);
+    hold_boot(d29(12, 11), 7);
+    hold_boot(d29(12, 12), 9);
+    run("BOOT до 10 с", d29(12, 14));
+    check("не перезапустилася", W->boots == 1);
+    check("налаштування на місці", nvs_len("token") && nvs_len("chat_id") && nvs_len("pin_hash"));
+    check("світлодіод не блимає", W->led_flips == 0);
+
+    world(d29(12, 0));
+    power_at(d29(12, 5), false);
+    power_at(d29(12, 8), true);
+    sim_at(d29(12, 10), [] { W->led_flips = 0; W->btn = true; });
+    sim_at(d29(12, 10, 9), [] { W->note[0] = nvs_len("token") && nvs_len("pin_hash") && W->led_flips == 0; });
+    sim_at(d29(12, 10, 13), [] {
+        W->note[1] = !nvs_len("token") && !nvs_len("pin_hash") && !nvs_len("pin_salt") && W->boots == 1;
+        W->note[2] = W->led_flips;
+    });
+    sim_at(d29(12, 10, 14), [] { W->btn = false; });
+    sim_run(d29(12, 14));
+    check("на 9-й секунді ще нічого", W->note[0]);
+    check("на 13-й секунді скинуто, перезапуску ще немає", W->note[1]);
+    check("світлодіод блимає", W->note[2] >= 8);
+    check("перезапуск після відпускання", W->boots == 2);
+    for (const char *k : {"token", "chat_id", "group_id", "ping_url", "ping_key", "sched_grp"}) {
+        check(k, nvs_len(k) == 0);
+    }
+    check("статистика лишилася", nvs_len("outage_cnt") && nvs_len("power_log"));
+}
+
 int main(int argc, char **argv)
 {
     kyiv_tz();
     static const struct { const char *name; void (*fn)(); } kTests[] = {
         {"alerts", test_alerts}, {"offline", test_offline}, {"restart", test_restart},
-        {"pause", test_pause}, {"status", test_status}, {"group", test_group}};
+        {"pause", test_pause}, {"status", test_status}, {"group", test_group},
+        {"button", test_button}};
     for (const auto &t : kTests) {
         if (argc < 2 || !strcmp(argv[1], t.name)) {
             t.fn();

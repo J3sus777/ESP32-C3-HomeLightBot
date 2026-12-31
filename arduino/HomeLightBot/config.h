@@ -35,9 +35,7 @@ constexpr int kMinValidYear = 2024;           // рік, з якого час в
 constexpr uint32_t kAliveSaveMs = 10 * 60 * 1000;   // як часто запам'ятовувати, що плата працює (для журналу)
 
 // ---------------- Кнопка BOOT ----------------
-constexpr uint32_t kApHoldMs = 1000;              // 1–4 с — увімкнути точку доступу для налаштування
-constexpr uint32_t kResetSettingsHoldMs = 5000;   // 5–9 с — скидання Telegram і паролів
-constexpr uint32_t kResetWifiHoldMs = 10000;      // 10 с і довше — забути мережу Wi-Fi
+constexpr uint32_t kResetHoldMs = 10000;          // утримання — скинути всі налаштування
 
 // ---------------- Telegram ----------------
 constexpr const char *kTgHost = "https://api.telegram.org";

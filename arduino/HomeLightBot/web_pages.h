@@ -92,7 +92,7 @@ input:focus,select:focus{border-color:#5ea8ff;background:#141b24;box-shadow:0 0 
 <div class="msg" id="stm"></div>
 </div>
 <div class="card">
-<h3>Пристрій<button type="button" class="inf" data-i="i_dev" aria-label="Пояснення" aria-expanded="false">i</button></h3>
+<h3>Пристрій</h3>
 <div class="row"><span>Wi-Fi</span><span id="wifi"></span></div>
 <div class="row"><span>IP</span><span id="ip"></span></div>
 <div class="row"><span>MAC</span><span id="mac"></span></div>
@@ -107,8 +107,6 @@ input:focus,select:focus{border-color:#5ea8ff;background:#141b24;box-shadow:0 0 
 <div class="row"><span>Прошивка</span><span id="fw"></span></div>
 <button class="btn sec" id="restart">Перезавантажити</button>
 <div class="msg" id="svm"></div>
-<p class="muted hidden" id="i_dev">Кнопка BOOT (дія після відпускання): 1–4 с — увімкнути точку доступу для налаштування;
-5–9 с — скинути Telegram і пароль; 10 с — забути мережу Wi-Fi.</p>
 </div>
 </section>
 
@@ -219,7 +217,7 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 <div class="msg" id="apm"></div>
 <p class="muted hidden" id="i_ap">Точка доступу захищена паролем і вимикається сама через <span id="apmin">10</span> хв
 (поки до неї хтось під'єднаний — не раніше, ніж він від'єднається, але не довше 30 хв).
-Увімкнути її можна тут, кнопкою BOOT (1–4 с) або командою ap у Serial Monitor. Адреса сторінки в ній — http://192.168.4.1</p>
+Увімкнути її можна тут або командою ap у Serial Monitor. Адреса сторінки в ній — http://192.168.4.1</p>
 </div>
 </section>
 

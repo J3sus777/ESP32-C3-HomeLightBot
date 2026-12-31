@@ -35,6 +35,10 @@ struct World {
     int reset_reason;
     size_t act;              // наступна дія сценарію
     int boots;
+    bool btn;                // кнопку BOOT натиснуто
+    int led_flips;           // скільки разів світлодіод змінив стан
+    uint32_t led;
+    int note[3];             // що сценарій помітив (плата — окремий процес)
     int errors;              // записи журналу рівня E
     char last_error[200];
     char sched[3][49];       // графік: день 0 — перший день сценарію; '+', '-', '?'; "" — немає

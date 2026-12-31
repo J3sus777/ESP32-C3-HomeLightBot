@@ -243,7 +243,13 @@ int net_get_rssi() { return -73; }
 void net_request_ap(bool) {}
 bool net_ap_active() { return false; }
 bool net_clear_credentials() { return true; }
-void app_reset_settings() {}
+int gpio_get_level(gpio_num_t) { return W->btn ? 0 : 1; }
+esp_err_t gpio_set_level(gpio_num_t, uint32_t v)
+{
+    if (v != W->led) W->led_flips++;
+    W->led = v;
+    return ESP_OK;
+}
 void ota_versions(char *a, char *b, size_t n) { snprintf(a, n, "2.0.1"); snprintf(b, n, "2.1.0"); }
 void ota_poll() {}
 void ota_flash_usage(uint32_t *u, uint32_t *t) { *u = 1457000; *t = 1966080; }
