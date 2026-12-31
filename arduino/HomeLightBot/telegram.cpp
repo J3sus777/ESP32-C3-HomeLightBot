@@ -1431,35 +1431,56 @@ static const char *tg_state_text()
     return "працює, права в групі перевірити не вдалося";
 }
 
-static void append_cloudflare()
+// Стан джерела: коли востаннє відповіло; err — не порожній, якщо остання спроба невдала
+static void append_link(const char *name, int64_t last_ts, int64_t ago_s, const char *err)
 {
-    PingInfo pi;
-    ping_get_info(&pi);
     char at[32];
-    clock_text(pi.last_ok_ts, at, sizeof(at));
-    append(s_msg, sizeof(s_msg), "\n🛡 Cloudflare: ");
-    if (!pi.enabled) {
-        append(s_msg, sizeof(s_msg), "не налаштовано");
-    } else if (pi.last_try_mono_us >= 0 && !pi.last_ok) {
+    clock_text(last_ts, at, sizeof(at));
+    append(s_msg, sizeof(s_msg), "\n%s: ", name);
+    if (err[0]) {
         append(s_msg, sizeof(s_msg), "не відповідає");
         if (at[0]) {
             append(s_msg, sizeof(s_msg), ", востаннє о %s", at);
         }
-        if (pi.error[0]) {
-            append(s_msg, sizeof(s_msg), ": %s", pi.error);
-        }
-    } else if (pi.last_ok_mono_us >= 0) {
-        const int64_t ago = (esp_timer_get_time() - pi.last_ok_mono_us) / 1000000;
+        append(s_msg, sizeof(s_msg), ": %s", err);
+    } else if (at[0]) {
         char d[48];
-        if (ago < 60) {
-            snprintf(d, sizeof(d), "%d с", static_cast<int>(ago));
+        if (ago_s < 60) {
+            snprintf(d, sizeof(d), "%d с", ago_s > 0 ? static_cast<int>(ago_s) : 0);
         } else {
-            fmt_duration(ago, d, sizeof(d));
+            fmt_duration(ago_s, d, sizeof(d));
         }
-        append(s_msg, sizeof(s_msg), "відповів о %s (%s тому)", at, d);
+        append(s_msg, sizeof(s_msg), "остання відповідь %s (%s тому)", at, d);
     } else {
         append(s_msg, sizeof(s_msg), "ще не відповідав");
     }
+}
+
+static void append_cloudflare()
+{
+    PingInfo pi;
+    ping_get_info(&pi);
+    if (!pi.enabled) {
+        append(s_msg, sizeof(s_msg), "\n🛡 Cloudflare: не налаштовано");
+        return;
+    }
+    const bool failed = pi.last_try_mono_us >= 0 && !pi.last_ok;
+    append_link("🛡 Cloudflare", time_resolve(pi.last_ok_ts, pi.last_ok_mono_us),
+                (esp_timer_get_time() - pi.last_ok_mono_us) / 1000000, failed ? pi.error : "");
+}
+
+// Звідки плата знає про відключення: дзеркало графіка і Telegram-канал ДТЕК
+static void append_dtek(const SchedInfo &si)
+{
+    if (!si.group[0]) {
+        append(s_msg, sizeof(s_msg), "\n🗓 Дзеркало ДТЕК: чергу не вибрано\n📢 Канал ДТЕК: чергу не вибрано");
+        return;
+    }
+    const int64_t now = static_cast<int64_t>(time(nullptr));
+    append_link("🗓 Дзеркало ДТЕК", si.fetched_ts, now - si.fetched_ts, si.error);
+    char err[64];
+    const int64_t ts = schedule_channel_info(err, sizeof(err));
+    append_link("📢 Канал ДТЕК", ts, now - ts, err);
 }
 
 // /status — стан плати, графік, зв'язок
@@ -1499,6 +1520,7 @@ static void build_status_reply()
     append(s_msg, sizeof(s_msg), "\n\n🌐 <b>Зв'язок</b>\n📶 Wi-Fi: %d dBm (%s)", rssi,
            rssi >= -60 ? "сильний" : rssi >= -75 ? "в межах норми" : rssi >= -85 ? "слабкий" : "дуже слабкий");
     append_cloudflare();
+    append_dtek(si);
     append(s_msg, sizeof(s_msg), "\n💬 Telegram: %s", tg);
 
     const unsigned total = static_cast<unsigned>(heap_caps_get_total_size(MALLOC_CAP_8BIT));

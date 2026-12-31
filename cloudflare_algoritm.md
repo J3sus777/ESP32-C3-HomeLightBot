@@ -257,7 +257,7 @@ GET https://webhookhomelightbot.<піддомен>.workers.dev/ping?key=<PING_KE
    Або в Serial Monitor: `ping_set https://webhookhomelightbot.<піддомен>.workers.dev КЛЮЧ`.
 2. Перевірка: кнопка **«Перевірити зв'язок зараз»** (команда `ping`) — за кілька секунд під кнопками
    з'явиться «Зв'язок з Cloudflare: останній успішний о ГГ:ХХ». У `/status` у Telegram — «🛡 Cloudflare:
-   відповів о ГГ:ХХ». На вкладці «Стан» → «Пристрій»: «Синхронізація
+   остання відповідь ГГ:ХХ». На вкладці «Стан» → «Пристрій»: «Синхронізація
    з Cloudflare — налаштовано».
 3. У Worker'і `/diag` → `last_ping` — час останнього пінгу від плати.
 

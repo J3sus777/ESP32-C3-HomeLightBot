@@ -383,7 +383,9 @@ static void test_status()
              "💬 Telegram: працює, у групі бот — адміністратор\n\n⚙️ Плата\n🧠 RAM: зайнято 176 з 279 КБ (63 %)\n"
              "💾 Flash: прошивка займає 1,4 з 1,9 МБ (74 %)\n🕐 Час: 29.12.2026 18:33\n❄️ Зимовий час, на літній перейдемо 28.03.2027\n"
              "⏱️ Працює: 6 год 33 хв");
-    check("Cloudflare", has(sent(kOwner, d29(18, 33, 20), d29(18, 34)), "🛡 Cloudflare: відповів о 18:"));
+    check("Cloudflare", has(sent(kOwner, d29(18, 33, 20), d29(18, 34)), "🛡 Cloudflare: остання відповідь 18:"));
+    check("джерела ДТЕК", has(sent(kOwner, d29(18, 33, 20), d29(18, 34)), "тому)\n🗓 Дзеркало ДТЕК: остання відповідь 18:") &&
+          has(sent(kOwner, d29(18, 33, 20), d29(18, 34)), "тому)\n📢 Канал ДТЕК: не відповідає: HTTP 503\n💬"));
     check("PIN-код видалено", count("deleteMessage") == 2);
     check("кнопки під /status", count("sendMessage", "\"text\":\"📊 Звіт\",\"callback_data\":\"rep\"") == 1 && count("sendMessage", "\"⏸ Пауза\",\"callback_data\":\"m:p\"") == 1);
     check("вибір черги без PIN-коду", has(sent(kOwner, d29(18, 35), d29(18, 36, 30)), "черга зараз: 6.1\nВиберіть свою:|✅ Ваша черга тепер 5.2"));
@@ -518,6 +520,7 @@ static void test_status()
     press_at(d29(12, 11), kOwner, "m:t");
     press_at(d29(12, 12), kOwner, "m:d");
     run("тести без налаштувань", d29(12, 15));
+    check("без черги", has(sent(kOwner), "🛡 Cloudflare: не налаштовано\n🗓 Дзеркало ДТЕК: чергу не вибрано\n📢 Канал ДТЕК: чергу не вибрано\n💬"));
     check("підказки", count("answerCallbackQuery", "Cloudflare не налаштовано") == 1 && count("answerCallbackQuery", "Спочатку виберіть чергу") == 1);
 
     static const char *const kGroupStates[][3] = {
