@@ -33,16 +33,12 @@ static const char *TAG = "sched";
 
 namespace {
 
-// Стан півгодини
-enum : uint8_t { kOn = 0, kOff = 1, kMaybe = 2, kNone = 0xFF };
-constexpr int kHalves = 48;
-constexpr int kDays = 3;
-constexpr int64_t kHalfSec = 1800;
-
-struct Day {
-    int64_t midnight;          // Unix-час початку доби (ключ дня в дзеркалі)
-    uint8_t half[kHalves];
-};
+// Коротші імена для sched_calc.h
+constexpr uint8_t kOn = kSlotOn, kOff = kSlotOff, kMaybe = kSlotMaybe, kNone = kSlotNone;
+constexpr int kHalves = kSchedHalves;
+constexpr int kDays = kSchedDays;
+constexpr int64_t kHalfSec = kSchedHalfSec;
+using Day = SchedDay;
 
 // Зберігається в NVS як blob; при зміні структури — збільшити версію
 struct Cache {
@@ -488,78 +484,11 @@ bool same_content(const Cache &a, const Cache &b)
 // ---------------------------------------------------------------------------
 // Пошук у графіку (під s_mtx)
 // ---------------------------------------------------------------------------
-int64_t local_midnight(int64_t ts, int day_offset)
-{
-    time_t t = static_cast<time_t>(ts);
-    struct tm tm;
-    localtime_r(&t, &tm);
-    tm.tm_mday += day_offset;
-    tm.tm_hour = tm.tm_min = tm.tm_sec = 0;
-    tm.tm_isdst = -1;
-    return static_cast<int64_t>(mktime(&tm));
-}
-
-uint8_t slot_at(int64_t ts)
-{
-    time_t t = static_cast<time_t>(ts);
-    struct tm tm;
-    localtime_r(&t, &tm);
-    int idx = tm.tm_hour * 2 + (tm.tm_min >= 30 ? 1 : 0);
-    int64_t mid = local_midnight(ts, 0);
-    for (const Day &d : s_cache.days) {
-        if (d.midnight != 0 && d.midnight == mid) {
-            return d.half[idx];
-        }
-    }
-    return kNone;
-}
-
-int64_t slot_start(int64_t ts)
-{
-    time_t t = static_cast<time_t>(ts);
-    struct tm tm;
-    localtime_r(&t, &tm);
-    tm.tm_min = tm.tm_min >= 30 ? 30 : 0;
-    tm.tm_sec = 0;
-    tm.tm_isdst = -1;
-    return static_cast<int64_t>(mktime(&tm));
-}
-
-bool is_off(uint8_t s) { return s == kOff || s == kMaybe; }
-
-// Кінець блоку відключення, що містить ts: початок першої півгодини зі світлом; 0 — невідомо.
-// known — до якого часу графік відомий, якщо кінець невідомий.
-int64_t block_end(int64_t ts, int64_t *known = nullptr)
-{
-    int64_t t = slot_start(ts);
-    const uint8_t kind = slot_at(t);   // «вимкнуть» і «можливо вимкнуть» — різні проміжки
-    for (int i = 0; i < kHalves * kDays; i++, t += kHalfSec) {
-        uint8_t s = slot_at(t);
-        if (s != kind && s != kNone) {
-            return t;
-        }
-        if (s == kNone) {
-            if (known) {
-                *known = i > 0 ? t : 0;
-            }
-            return 0;
-        }
-    }
-    return 0;
-}
-
-// Початок блоку відключення, що містить ts: перша півгодина без світла поспіль; 0 — невідомо
-int64_t block_start(int64_t ts)
-{
-    int64_t t = slot_start(ts);
-    for (int i = 0; i < kHalves * kDays; i++) {
-        if (slot_at(t - kHalfSec) != slot_at(t)) {
-            return t;   // до відомого графіка — рахуємо від його початку
-        }
-        t -= kHalfSec;
-    }
-    return 0;
-}
+int64_t local_midnight(int64_t ts, int day_offset) { return sched_midnight(ts, day_offset); }
+uint8_t slot_at(int64_t ts) { return sched_slot_at(s_cache.days, ts); }
+int64_t slot_start(int64_t ts) { return sched_slot_start(ts); }
+bool is_off(uint8_t s) { return sched_is_off(s); }
+int64_t block_end(int64_t ts) { return sched_block_end(s_cache.days, ts); }
 
 esp_err_t notify_task()
 {
@@ -1527,38 +1456,18 @@ SchedVerdict schedule_classify(int64_t ts)
 {
     Lock l;
     SchedVerdict v = {};
+    if (s_group[0]) {
+        v = sched_classify(s_cache.days, ts);
+    }   // інакше NoGroup
     copy_str(v.group, sizeof(v.group), s_group);
-    if (!s_group[0]) {
-        v.kind = SchedKind::NoGroup;
-        return v;
-    }
-    uint8_t now = ts > 0 ? slot_at(ts) : static_cast<uint8_t>(kNone);
-    if (now == kNone) {
-        v.kind = SchedKind::Unknown;
-        return v;
-    }
-    // Фактично вимикають не секунда в секунду: дивимося і на сусідні моменти в межах допуску
-    const int64_t tol = cfg::kSchedToleranceSec;
-    const int64_t probes[] = {ts, ts + tol};   // раніше за графік — так; після його кінця світло вже мало бути
-    for (int64_t p : probes) {
-        uint8_t s = slot_at(p);
-        if (s == kOff) {
-            v.kind = SchedKind::Planned;
-            v.until_ts = block_end(p, &v.known_ts);
-            v.from_ts = block_start(p);
-            return v;
-        }
-    }
-    for (int64_t p : probes) {
-        if (slot_at(p) == kMaybe) {
-            v.kind = SchedKind::Possible;
-            v.until_ts = block_end(p, &v.known_ts);
-            v.from_ts = block_start(p);
-            return v;
-        }
-    }
-    v.kind = SchedKind::Unplanned;
     return v;
+}
+
+bool schedule_hint(bool power_on, int64_t off_ts, char *buf, size_t size)
+{
+    Lock l;
+    return sched_hint({power_on, off_ts, static_cast<int64_t>(time(nullptr)), s_emerg.load(), s_group[0] != '\0',
+                       s_cache.days}, buf, size);
 }
 
 RestoreVerdict schedule_classify_restore(int64_t off_ts, int64_t on_ts)
@@ -1602,10 +1511,10 @@ RestoreVerdict schedule_classify_restore(int64_t off_ts, int64_t on_ts)
     }
     v.sched_end = end;
     int64_t d = on_ts - end;
-    if (d > cfg::kSchedToleranceSec) {
+    if (d > kSchedTolSec) {
         v.kind = RestoreKind::Late;
         v.diff_s = d;
-    } else if (-d > cfg::kSchedToleranceSec) {
+    } else if (-d > kSchedTolSec) {
         v.kind = RestoreKind::Early;
         v.diff_s = -d;
     } else {
@@ -1671,24 +1580,6 @@ bool schedule_old_day_text(int day_offset, char *buf, size_t size)
     }
     Lock l;
     return !strcmp(s_old.group, s_group) && !strcmp(s_old.region, s_region) && day_text(s_old, day_offset, buf, size, nullptr);
-}
-
-bool schedule_in_off_block(int64_t ts, int64_t *until)
-{
-    *until = 0;
-    Lock l;
-    if (!s_group[0] || ts <= 0 || !is_off(slot_at(ts))) {
-        return false;
-    }
-    int64_t t = slot_start(ts);
-    for (int i = 0; i < kHalves * kDays; i++, t += kHalfSec) {
-        const uint8_t s = slot_at(t);
-        if (!is_off(s)) {
-            *until = s == kOn ? t : 0;
-            break;
-        }
-    }
-    return true;
 }
 
 bool schedule_next_off(int64_t ts, int64_t *start, int64_t *end, bool *possible)

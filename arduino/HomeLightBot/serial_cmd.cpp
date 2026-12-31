@@ -128,7 +128,7 @@ static void cmd_status()
     out("Працює:          %s", buf);
     out("Причина запуску: %s", reset_reason_str());
     power_fmt_since(ps, buf, sizeof(buf));
-    out("Світло:          %s (%s)", ps.power_on ? "є" : "немає", buf);
+    out("Світло:          %s (%s)", ps.power_on ? "присутнє" : "відсутнє", buf);
     out("Час:             %s", time_is_synced() ? "синхронізовано" : "ще не синхронізовано");
     out("Літній час:      %s", time_dst_text());
     {

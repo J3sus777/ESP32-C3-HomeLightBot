@@ -382,7 +382,7 @@ $('nopwlink').onclick=e=>{e.preventDefault();document.querySelector('nav button[
 async function refresh(){
  try{
   const s=await api('/api/status');
-  const p=$('pw');p.textContent=s.power?'💡 Світло є':'🔴 Світла немає';p.className='big '+(s.power?'ok':'bad');
+  const p=$('pw');p.textContent=s.power?'🟢 Світло присутнє':'🔴 Світло відсутнє';p.className='big '+(s.power?'ok':'bad');
   set('since',(s.power?'З ':(s.since.startsWith('невідомо')?'Початок відключення: ':'Відключення з '))+s.since+(s.cur_out?' · триває '+s.cur_out:''));
   set('outages',s.outages);set('last',s.last_out);set('time',s.time);
   set('wifi',s.wifi?(s.ssid+', '+s.rssi+' dBm'):(s.ssid?'немає з\'єднання з «'+s.ssid+'»':'мережу не задано'));

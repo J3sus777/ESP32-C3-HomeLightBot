@@ -111,7 +111,6 @@ constexpr int kDtekFailMax = 6;              // після стількох по
 constexpr int kSchedHttpTimeoutMs = 15000;
 constexpr size_t kSchedMaxBytes = 512 * 1024;          // захист від нескінченної відповіді
 constexpr size_t kSchedMinFreeBlock = 24 * 1024;       // мінімум суцільної пам'яті для TLS
-constexpr int64_t kSchedToleranceSec = 15 * 60;        // допуск: вимикають не секунда в секунду
 constexpr int64_t kSchedRemindSec = 30 * 60;           // попередження до відключення
 constexpr int kSchedDailyHour = 8;                     // щоденний графік на сьогодні о 08:00
 constexpr int kSchedDailyLastHour = 12;                // пропущений о 08:00 — надіслати до 12:00

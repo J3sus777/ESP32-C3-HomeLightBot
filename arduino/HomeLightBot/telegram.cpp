@@ -67,6 +67,7 @@ static void set_pause(int64_t until);
 
 static TgEvent s_cur;
 static bool s_has_cur = false;
+static std::atomic<int64_t> s_last_on_mono{-1};   // esp_timer останньої появи світла, поставленої в чергу
 
 static int64_t mono_ms() { return esp_timer_get_time() / 1000; }
 
@@ -239,15 +240,6 @@ static int send_text(const char *chat_id, const char *text, cJSON *markup = null
 
 static void html_escape(const char *in, char *out, size_t size);
 
-// Назва надзвичайних відключень, що зараз діють (за банером ДТЕК); "" — немає
-static const char *emerg_name(uint8_t f)
-{
-    if ((f & kSchedEmergAvar) && (f & kSchedEmergExtra)) return "аварійні та екстрені";
-    if (f & kSchedEmergAvar) return "аварійні";
-    if (f & kSchedEmergExtra) return "екстрені";
-    return "";
-}
-
 // 400/403 — помилка адресата: повтор не допоможе
 static bool permanent_failure(int status) { return status == 400 || status == 403; }
 
@@ -267,78 +259,25 @@ static void append(char *buf, size_t size, const char *fmt, ...)
     va_end(ap);
 }
 
-// "сьогодні" / "завтра" / "ДД.ММ.РРРР" для моменту ts
-static void day_word(int64_t ts, char *buf, size_t size)
-{
-    time_t now = time(nullptr);
-    time_t t = static_cast<time_t>(ts);
-    struct tm a;
-    struct tm b;
-    localtime_r(&now, &a);
-    localtime_r(&t, &b);
-    a.tm_hour = b.tm_hour = 12;
-    a.tm_min = b.tm_min = a.tm_sec = b.tm_sec = 0;
-    a.tm_isdst = b.tm_isdst = -1;
-    long days = lround(difftime(mktime(&b), mktime(&a)) / 86400.0);
-    if (days == 0) {
-        snprintf(buf, size, "сьогодні");
-    } else if (days == 1) {
-        snprintf(buf, size, "завтра");
-    } else {
-        snprintf(buf, size, "%02u.%02u.%04u", static_cast<unsigned>(b.tm_mday % 100),
-                 static_cast<unsigned>((b.tm_mon + 1) % 100), static_cast<unsigned>((b.tm_year + 1900) % 10000));
-    }
-}
+// Стан світла скрізь називаємо однаково
+static constexpr const char *kLightOn = "Світло присутнє";
+static constexpr const char *kLightOff = "Світло відсутнє";
 
 // "13:01" — сьогодні; "23:40 учора"; "13:01 27.12"; "" — час невідомий
 static void clock_text(int64_t ts, char *buf, size_t size)
 {
-    buf[0] = '\0';
-    if (ts <= 0) {
-        return;
-    }
-    fmt_hhmm(ts, buf, size);
-    const time_t t = static_cast<time_t>(ts);
-    const time_t now = time(nullptr);
-    struct tm a;
-    struct tm b;
-    localtime_r(&t, &a);
-    localtime_r(&now, &b);
-    a.tm_hour = b.tm_hour = 12;
-    a.tm_min = b.tm_min = a.tm_sec = b.tm_sec = 0;
-    a.tm_isdst = b.tm_isdst = -1;
-    const long days = lround(difftime(mktime(&b), mktime(&a)) / 86400.0);
-    const size_t n = strlen(buf);
-    if (days == 1) {
-        snprintf(buf + n, size - n, " учора");
-    } else if (days > 1) {
-        snprintf(buf + n, size - n, " %02u.%02u", static_cast<unsigned>(a.tm_mday % 100),
-                 static_cast<unsigned>((a.tm_mon + 1) % 100));
-    }
+    sched_clock_text(ts, static_cast<int64_t>(time(nullptr)), buf, size);
 }
 
-// Кінець доби у графіку — "24:00", а не "00:00"
-static void sched_hhmm(int64_t ts, char *buf, size_t size)
-{
-    fmt_hhmm(ts, buf, size);
-    if (!strcmp(buf, "00:00")) {
-        snprintf(buf, size, "24:00");
-    }
-}
-
-// «🔴 13:01 — світло вимкнули»; часу не знаємо — «🔴 Світло вимкнули»
-static void append_title(int64_t ts, const char *mark, const char *timed, const char *untimed)
+// «🔴 13:01 — Світло відсутнє»; часу не знаємо — «🔴 Світло відсутнє»
+static void append_title(int64_t ts, const char *mark, const char *what, const char *tail)
 {
     char at[32];
     clock_text(ts, at, sizeof(at));
-    if (at[0]) {
-        append(s_msg, sizeof(s_msg), "%s <b>%s — %s</b>", mark, at, timed);
-    } else {
-        append(s_msg, sizeof(s_msg), "%s <b>%s</b>", mark, untimed);
-    }
+    append(s_msg, sizeof(s_msg), "%s <b>%s%s%s%s</b>", mark, at, at[0] ? " — " : "", what, tail);
 }
 
-// «Світло було 5 год 20 хв (з 07:41).» / «Не було 9 год 24 хв (з 13:01).»; невідомо — рядка немає
+// «💡 Світло було 5 год 20 хв (з 07:41)» / «💡 Світла не було 9 год 24 хв (з 13:01)»; невідомо — рядка немає
 static void append_was(const char *what, int64_t from_ts, int64_t from_mono, int64_t to_ts, int64_t to_mono)
 {
     const int64_t from = time_resolve(from_ts, from_mono);
@@ -352,99 +291,42 @@ static void append_was(const char *what, int64_t from_ts, int64_t from_mono, int
     if (sec < 0) {
         return;
     }
-    if (sec < 60 && !strcmp(what, "Не було")) {
-        append(s_msg, sizeof(s_msg), "\nЗникало менш ніж на хвилину.");
+    if (sec < 60 && !strcmp(what, "Світла не було")) {
+        append(s_msg, sizeof(s_msg), "\n💡 Зникало менш ніж на хвилину");
         return;
     }
     char d[48];
     char at[32];
     fmt_duration(sec, d, sizeof(d));
     clock_text(from, at, sizeof(at));
-    append(s_msg, sizeof(s_msg), "\n%s %s", what, d);
+    append(s_msg, sizeof(s_msg), "\n💡 %s %s", what, d);
     if (at[0]) {
         append(s_msg, sizeof(s_msg), " (з %s)", at);
     }
-    append(s_msg, sizeof(s_msg), ".");
 }
 
-// Після вимкнення: чи за графіком і коли чекати на світло
-static void append_off_forecast(int64_t off_ts)
+// Рядок ⏳ на цю мить
+static void append_hint(bool power_on, int64_t off_ts)
+{
+    char h[160];
+    if (schedule_hint(power_on, off_ts, h, sizeof(h))) {
+        append(s_msg, sizeof(s_msg), "\n%s", h);
+    }
+}
+
+// «🗓 Вимкнули за графіком» — за часом вимкнення; поза графіком і під час екстрених відключень рядка немає
+static void append_off_verdict(int64_t off_ts)
 {
     if (schedule_emergency()) {
-        append(s_msg, sizeof(s_msg), "\nЗараз %s відключення, графік не діє.", emerg_name(schedule_emergency()));
         return;
     }
-    const SchedVerdict v = schedule_classify(off_ts);
-    char b[16];
-    switch (v.kind) {
-    case SchedKind::Planned:
-    case SchedKind::Possible: {
-        const char *how = v.kind == SchedKind::Planned ? "За графіком" : "За графіком у цей час могли вимкнути";
-        if (v.until_ts > 0) {
-            sched_hhmm(v.until_ts, b, sizeof(b));
-            const bool past = v.until_ts <= static_cast<int64_t>(time(nullptr));   // пишемо із запізненням
-            append(s_msg, sizeof(s_msg), "\n%s, %s увімкнути о %s.", how, past ? "мали" : "мають", b);
-        } else if (v.known_ts > 0) {
-            sched_hhmm(v.known_ts, b, sizeof(b));
-            append(s_msg, sizeof(s_msg), "\n%s, щонайменше до %s.", how, b);
-        } else {
-            append(s_msg, sizeof(s_msg), "\n%s.", how);
-        }
-        break;
-    }
-    case SchedKind::Unplanned: {
-        int64_t start = 0;
-        int64_t end = 0;
-        if (schedule_next_off(off_ts, &start, &end)) {
-            char dw[24];
-            day_word(start, dw, sizeof(dw));
-            fmt_hhmm(start, b, sizeof(b));
-            append(s_msg, sizeof(s_msg), "\nНе за графіком: мало бути до %s%s%s.", b, strcmp(dw, "сьогодні") ? " " : "",
-                   strcmp(dw, "сьогодні") ? dw : "");
-        } else {
-            append(s_msg, sizeof(s_msg), "\nНе за графіком.");
-        }
-        break;
-    }
-    case SchedKind::NoGroup:
-    case SchedKind::Unknown:
-        break;   // нема чого сказати — мовчимо
+    const SchedKind k = schedule_classify(off_ts).kind;
+    if (k == SchedKind::Planned || k == SchedKind::Possible) {
+        append(s_msg, sizeof(s_msg), "\n🗓 %s", k == SchedKind::Planned ? "Вимкнули за графіком" : "За графіком могли вимкнути");
     }
 }
 
-// Коли чекати на наступне вимкнення: «Наступне вимкнення — завтра о 07:00 (до 11:00).»
-static void append_next_off(int64_t from_ts)
-{
-    if (schedule_emergency()) {
-        append(s_msg, sizeof(s_msg), "\nЩе діють %s відключення — можуть знову вимкнути.", emerg_name(schedule_emergency()));
-        return;
-    }
-    int64_t until = 0;
-    char a[16];
-    char b[16];
-    if (schedule_in_off_block(from_ts, &until) && until - from_ts > cfg::kSchedToleranceSec) {
-        sched_hhmm(until, a, sizeof(a));
-        append(s_msg, sizeof(s_msg), "\nЗа графіком мали дати о %s, тож можуть знову вимкнути.", a);
-        return;
-    }
-    int64_t start = 0;
-    int64_t end = 0;
-    if (!schedule_next_off(from_ts, &start, &end)) {
-        return;
-    }
-    char dw[24];
-    day_word(start, dw, sizeof(dw));
-    fmt_hhmm(start, a, sizeof(a));
-    const bool today = !strcmp(dw, "сьогодні");
-    append(s_msg, sizeof(s_msg), "\nНаступне вимкнення — %s%sо %s", today ? "" : dw, today ? "" : " ", a);
-    if (end > 0) {
-        sched_hhmm(end, b, sizeof(b));
-        append(s_msg, sizeof(s_msg), " (до %s)", b);
-    }
-    append(s_msg, sizeof(s_msg), ".");
-}
-
-// «Дали на 25 хв пізніше, ніж за графіком.» — лише якщо різниця помітна
+// «🗓 Дали на 25 хв пізніше, ніж за графіком» — лише якщо різниця помітна
 static void append_restore_verdict(int64_t off_ts, int64_t on_ts)
 {
     if (schedule_emergency()) {
@@ -454,10 +336,10 @@ static void append_restore_verdict(int64_t off_ts, int64_t on_ts)
     char d[48];
     fmt_duration(v.diff_s / 60 * 60, d, sizeof(d));   // 22:25:40 за годинником — це 25 хв, а не 26
     if (v.kind == RestoreKind::OnTime) {
-        append(s_msg, sizeof(s_msg), "\nУвімкнули за графіком.");
+        append(s_msg, sizeof(s_msg), "\n🗓 Увімкнули за графіком");
     } else if (v.kind == RestoreKind::Late) {
-        append(s_msg, sizeof(s_msg), "\nДали на %s пізніше, ніж за графіком.", d);
-    }   // раніше графіка — скаже append_next_off(): «мали дати о 22:00, тож можуть знову вимкнути»
+        append(s_msg, sizeof(s_msg), "\n🗓 Дали на %s пізніше, ніж за графіком", d);
+    }   // раніше графіка — скаже рядок ⏳: «За графіком 13:00–22:00 без світла, тож можуть вимкнути»
 }
 
 static bool older_than(int64_t ts, int64_t sec)
@@ -468,7 +350,7 @@ static bool older_than(int64_t ts, int64_t sec)
 // Чому сповіщення про світло не пішло протягом хвилини (cfg::kTgLateSec)
 enum class Why : uint8_t { None, Wifi, Inet, Unknown };
 static int64_t s_no_ip_us = -1;         // коли востаннє не було Wi-Fi (esp_timer)
-static Why s_skipped_why = Why::None;   // чому не пішло «світло вимкнули», замість якого пишемо «світло є»
+static Why s_skipped_why = Why::None;   // чому не пішло «світло відсутнє», замість якого пишемо «світло присутнє»
 
 static Why late_why(const TgEvent &ev)
 {
@@ -525,7 +407,7 @@ static void append_day(const char *label, const char *none, int day_offset)
     }
 }
 
-static void append_state(const PowerState &st, bool two_lines);
+static void append_state(const PowerState &st, bool hint);
 
 static void build_event_text(const TgEvent &ev)
 {
@@ -536,34 +418,35 @@ static void build_event_text(const TgEvent &ev)
 
     switch (ev.type) {
     case TgEventType::PowerOff:
-        append_title(ts, "🔴", "світло вимкнули", "Світло вимкнули");
+        append_title(ts, "🔴", kLightOff, "");
         append_was("Світло було", ev.off_ts, ev.off_mono_us, ev.ts, ev.mono_us);
         append_why(late_why(ev));
         if (still_so(ev)) {
-            append_off_forecast(ts);
+            append_off_verdict(ts);
+            append_hint(false, ts);
         }
         break;
 
     case TgEventType::PowerOn:
-        append_title(ts, "🟢", "світло є!", "Світло є!");
+        append_title(ts, "🟢", kLightOn, "!");
         if (ev.lost_boot_mono_us >= 0) {
             fmt_duration((ev.mono_us - ev.lost_boot_mono_us) / 1000000, t2, sizeof(t2));
-            append(s_msg, sizeof(s_msg), "\nНе було щонайменше %s, коли вимкнули — невідомо.", t2);
+            append(s_msg, sizeof(s_msg), "\n💡 Не було щонайменше %s, коли вимкнули — невідомо", t2);
         } else {
-            append_was("Не було", ev.off_ts, ev.off_mono_us, ev.ts, ev.mono_us);
+            append_was("Світла не було", ev.off_ts, ev.off_mono_us, ev.ts, ev.mono_us);
         }
         append_why(late_why(ev) != Why::None ? late_why(ev) : s_skipped_why);
         if (still_so(ev)) {
             append_restore_verdict(time_resolve(ev.off_ts, ev.off_mono_us), ts);
-            append_next_off(static_cast<int64_t>(time(nullptr)));
+            append_hint(true, 0);
         }
         break;
 
     case TgEventType::BatteryDead:
-        append_title(ts, "🟢", "світло є!", "Світло є!");
-        append_was("Не було", ev.off_ts, -1, ev.ts, ev.mono_us);
+        append_title(ts, "🟢", kLightOn, "!");
+        append_was("Світла не було", ev.off_ts, -1, ev.ts, ev.mono_us);
         if (ev.off_ts <= 0) {
-            append(s_msg, sizeof(s_msg), "\nСкільки не було — невідомо.");
+            append(s_msg, sizeof(s_msg), "\n💡 Скільки не було — невідомо");
         }
         if (ev.was_unpowered) {
             append(s_msg, sizeof(s_msg), "\n🔋 Акумулятор розрядився");
@@ -572,7 +455,7 @@ static void build_event_text(const TgEvent &ev)
         }
         if (still_so(ev)) {
             append_restore_verdict(ev.off_ts, ts);
-            append_next_off(static_cast<int64_t>(time(nullptr)));
+            append_hint(true, 0);
         }
         break;
 
@@ -580,14 +463,10 @@ static void build_event_text(const TgEvent &ev)
         // Хвилини рахуємо в момент надсилання — повідомлення могло трохи почекати в черзі
         int64_t left = ev.sched_start - static_cast<int64_t>(time(nullptr));
         fmt_duration(left > 60 ? left : 60, t2, sizeof(t2));
-        fmt_hhmm(ev.sched_start, t1, sizeof(t1));
-        append(s_msg, sizeof(s_msg), "⏰ <b>За %s %s світло</b>\nЗа графіком — з %s", t2,
-               ev.sched_possible ? "можуть вимкнути" : "вимкнуть", t1);
-        if (ev.sched_end > 0) {
-            sched_hhmm(ev.sched_end, t1, sizeof(t1));
-            append(s_msg, sizeof(s_msg), " до %s", t1);
-        }
-        append(s_msg, sizeof(s_msg), ".");
+        char h[160];
+        sched_window_text(ev.sched_start, ev.sched_end, ev.sched_possible, h, sizeof(h));
+        append(s_msg, sizeof(s_msg), "⏰ <b>За %s %s світло</b>\n%s", t2,
+               ev.sched_possible ? "можуть вимкнути" : "вимкнуть", h);
         break;
     }
 
@@ -738,7 +617,8 @@ static void build_event_text(const TgEvent &ev)
         PowerState st;
         state_get_power(&st);
         if (power_state_age_s(st) < 60) {   // щойно ввімкнули плату — відколи є світло, ми не бачили
-            append(s_msg, sizeof(s_msg), st.power_on ? "🟢 Світло є." : "🔴 Світла немає, працюю від акумулятора.");
+            append(s_msg, sizeof(s_msg), "%s %s%s", st.power_on ? "🟢" : "🔴", st.power_on ? kLightOn : kLightOff,
+                   st.power_on ? "" : ", працюю від акумулятора");
         } else {
             append_state(st, false);
         }
@@ -792,7 +672,7 @@ static bool adopt_migrated_group()
 // Сповіщення про вимкнення ще не пішло, а світло щойно дали: чекаємо, поки це підтвердиться (cfg::kConfirmMs)
 static bool off_outdated(const TgEvent &ev)
 {
-    if (ev.type != TgEventType::PowerOff || ev.sent_mask || uxQueueMessagesWaiting(s_queue) > 0) {
+    if (ev.type != TgEventType::PowerOff || ev.sent_mask || s_last_on_mono > ev.mono_us) {
         return false;
     }
     PowerState st;
@@ -819,8 +699,9 @@ static bool send_event(TgEvent &ev)
         ESP_LOGI(TAG, "Пауза — подію %d не надсилаємо", static_cast<int>(ev.type));
         return true;
     }
-    if (ev.type == TgEventType::Reminder && static_cast<int64_t>(time(nullptr)) >= ev.sched_start) {
-        ESP_LOGW(TAG, "Попередження про відключення застаріло (не встигли надіслати) — пропущено");
+    if (ev.type == TgEventType::Reminder &&
+        (static_cast<int64_t>(time(nullptr)) >= ev.sched_start || schedule_emergency())) {
+        ESP_LOGW(TAG, "Попередження про відключення застаріло (не встигли надіслати або графік не діє) — пропущено");
         return true;
     }
     if ((ev.type == TgEventType::SchedDaily || ev.type == TgEventType::SchedUpdate) &&
@@ -828,10 +709,8 @@ static bool send_event(TgEvent &ev)
         ESP_LOGW(TAG, "Повідомлення про графік за минулу добу — пропущено");
         return true;
     }
-    // Інтернету не було, а світло вже дали: вистачить одного повідомлення «світло є, не було …»
-    TgEvent next;
-    if (ev.type == TgEventType::PowerOff && !ev.sent_mask && xQueuePeek(s_queue, &next, 0) == pdTRUE &&
-        next.type == TgEventType::PowerOn) {
+    // Інтернету не було, а світло вже дали: вистачить одного повідомлення «світло присутнє, не було …»
+    if (ev.type == TgEventType::PowerOff && !ev.sent_mask && s_last_on_mono > ev.mono_us) {
         ESP_LOGI(TAG, "Світло вже з'явилося — окремо про вимкнення не пишемо");
         s_skipped_why = late_why(ev);   // причину скаже повідомлення про появу світла
         return true;
@@ -1118,24 +997,22 @@ static int parse_updates(Incoming *out, int max_out)
     return count;
 }
 
-// «Світло є, вже 3 год 15 хв (з 12:05)» / «Світла немає, вже 2 год (з 13:01)»
-static void append_state(const PowerState &st, bool two_lines)
+// «🔴 Світло відсутнє», ⏳ (якщо hint), «🕐 Час відключення: 13:30 (5 год 3 хв)»
+static void append_state(const PowerState &st, bool hint)
 {
+    const int64_t off = time_resolve(st.stats.off_ts, st.off_mono_us);
+    append(s_msg, sizeof(s_msg), "%s <b>%s</b>", st.power_on ? "🟢" : "🔴", st.power_on ? kLightOn : kLightOff);
+    if (hint) {
+        // Початок відключення втрачено — вважаємо, що воно почалося не пізніше запуску плати
+        append_hint(st.power_on, off > 0 ? off : time_resolve(st.boot_ts, st.boot_mono_us));
+    }
     char d[64];
     char at[32];
-    const bool known = power_fmt_state_duration(st, d, sizeof(d));
-    clock_text(st.power_on ? time_resolve(st.since_ts, st.since_mono_us) : time_resolve(st.stats.off_ts, st.off_mono_us),
-               at, sizeof(at));
-    append(s_msg, sizeof(s_msg), "%s <b>%s</b>", st.power_on ? "🟢" : "🔴", st.power_on ? "Світло є" : "Світла немає");
-    if (known && at[0] && power_state_age_s(st) < 60) {
-        append(s_msg, sizeof(s_msg), "%s%s о %s.", two_lines ? "\nЩойно " : ", щойно ", st.power_on ? "дали," : "вимкнули,", at);
-        return;
-    }
-    append(s_msg, sizeof(s_msg), "%s%s", two_lines ? "\nВже " : ", вже ", d);
-    if (known && at[0]) {
-        append(s_msg, sizeof(s_msg), " (з %s)", at);
-    }
-    append(s_msg, sizeof(s_msg), ".");
+    power_fmt_state_duration(st, d, sizeof(d));
+    clock_text(st.power_on ? time_resolve(st.since_ts, st.since_mono_us) : off, at, sizeof(at));
+    const int64_t age = power_state_age_s(st);
+    append(s_msg, sizeof(s_msg), "\n🕐 Час %s: %s (%s)", st.power_on ? "увімкнення" : "відключення",
+           at[0] ? at : "невідомо", at[0] && age >= 0 && age < 60 ? "щойно" : d);
 }
 
 static void build_question_reply()
@@ -1144,12 +1021,6 @@ static void build_question_reply()
     state_get_power(&st);
     s_msg[0] = '\0';
     append_state(st, true);
-    const int64_t now = time_is_synced() ? static_cast<int64_t>(time(nullptr)) : 0;
-    if (st.power_on) {
-        append_next_off(now);
-    } else {
-        append_off_forecast(time_resolve(st.stats.off_ts, st.off_mono_us));
-    }
 }
 
 // /status — чи все гаразд із платою
@@ -1188,37 +1059,53 @@ static void build_status_reply()
     append(s_msg, sizeof(s_msg), "Годинник: %s, час %s", t, time_dst_active() == 1 ? "літній" : "зимовий");
 }
 
-// /powerinfo — світло, статистика, графік
+// Графік одного дня у /powerinfo
+static void append_powerinfo_day(int day_offset)
+{
+    char day[256];
+    int off_min = 0;
+    const bool tomorrow = day_offset != 0;
+    if (!schedule_day_text(day_offset, day, sizeof(day), &off_min)) {
+        append(s_msg, sizeof(s_msg), "\nНа %s графік відключень відсутній", tomorrow ? "завтра" : "сьогодні");
+    } else if (off_min == 0) {
+        append(s_msg, sizeof(s_msg), "\n%s відключень немає", tomorrow ? "Завтра" : "Сьогодні");
+    } else {
+        append(s_msg, sizeof(s_msg), "\nГрафік відключень%s: %s", tomorrow ? " на завтра" : "", day);
+    }
+}
+
+// /powerinfo — світло, відключення за сьогодні, графік
 static void build_powerinfo_reply()
 {
     PowerState st;
     state_get_power(&st);
-    char d[48];
     s_msg[0] = '\0';
-    append_state(st, false);
-    if (st.stats.outage_cnt == 0) {
-        append(s_msg, sizeof(s_msg), "\n\nВідключень ще не було");
+    append_state(st, true);
+    PowerLogInfo li;
+    power_log_info(&li);
+    if (li.today) {
+        append(s_msg, sizeof(s_msg), "\n📊 К-сть відключень за сьогодні: %u", li.today);
     } else {
-        append(s_msg, sizeof(s_msg), "\n\nВідключень усього: %u", (unsigned)st.stats.outage_cnt);
+        append(s_msg, sizeof(s_msg), "\n📊 Сьогодні %s", st.power_on ? "не вимикали" : "нових вимкнень не було");
     }
-    if (st.stats.last_out_s) {
-        fmt_duration(st.stats.last_out_s, d, sizeof(d));
-        append(s_msg, sizeof(s_msg), "\nОстаннє тривало %s", d);
+    if (li.last_outage_ts > 0) {
+        char d[48];
+        char at[32];
+        fmt_duration(clock_span_s(li.last_outage_ts, static_cast<int64_t>(time(nullptr))), d, sizeof(d));
+        clock_text(li.last_outage_ts, at, sizeof(at));
+        append(s_msg, sizeof(s_msg), "\n⏱️ %s відключення: %s (%s тому)", st.power_on ? "Останнє" : "Попереднє", at, d);
     }
-    if (pause_active()) {
+    if (telegram_stats_frozen()) {
         append(s_msg, sizeof(s_msg), "\nНа паузі відключення не рахую");
     }
     SchedInfo si;
     schedule_get_info(&si);
-    if (schedule_emergency()) {
-        append(s_msg, sizeof(s_msg), "\n\n⚡ Діють %s відключення, графік може не збігатися", emerg_name(schedule_emergency()));
-    }
     if (si.group[0]) {
-        append(s_msg, sizeof(s_msg), "\n\n<b>Графік</b>, черга %s", si.group);
-        append_day("Сьогодні без світла", "Сьогодні відключень немає.", 0);
-        append_day("Завтра без світла", "Завтра відключень немає.", 1);
+        append(s_msg, sizeof(s_msg), "\n\n🗓 <b>Черга %s</b>", si.group);
+        append_powerinfo_day(0);
+        append_powerinfo_day(1);
     } else {
-        append(s_msg, sizeof(s_msg), "\n\nЧергу не вибрано, тож графіка не знаю: /queue");
+        append(s_msg, sizeof(s_msg), "\n\nОберіть чергу. Відкрийте /status");
     }
 }
 
@@ -2236,6 +2123,9 @@ void telegram_start()
 
 bool telegram_post(const TgEvent &ev)
 {
+    if (ev.type == TgEventType::PowerOn && ev.mono_us > s_last_on_mono) {
+        s_last_on_mono = ev.mono_us;
+    }
     if (xQueueSend(s_queue, &ev, 0) != pdTRUE) {
         // Черга повна: відкидаємо найстарішу подію, щоб зберегти найсвіжіші
         TgEvent dropped;
