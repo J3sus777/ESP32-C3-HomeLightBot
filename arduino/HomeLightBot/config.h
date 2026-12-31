@@ -32,6 +32,7 @@ constexpr uint32_t kPowerSampleMs = 200;      // період зчитуванн
 constexpr uint8_t kDebounceSamples = 3;       // однакових зчитувань поспіль для зміни стану
 constexpr uint32_t kConfirmMs = 10000;        // зміна протрималася стільки — сповіщаємо; менше — блимання
 constexpr int kMinValidYear = 2024;           // рік, з якого час вважається синхронізованим
+constexpr uint32_t kAliveSaveMs = 10 * 60 * 1000;   // як часто запам'ятовувати, що плата працює (для журналу)
 
 // ---------------- Кнопка BOOT ----------------
 constexpr uint32_t kApHoldMs = 1000;              // 1–4 с — увімкнути точку доступу для налаштування

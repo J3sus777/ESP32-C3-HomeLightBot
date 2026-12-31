@@ -15,6 +15,14 @@ void power_monitor_on_told(int64_t on_ts);
 // Надіслати ще раз усе, про що не сповістили; false — нічого такого немає
 bool power_monitor_resend_unsent();
 
+// Лічильники з журналу світла (power_log.h)
+struct PowerLogInfo {
+    unsigned today;           // відключень, що почалися сьогодні
+    unsigned month;           // … з 1-го числа
+    int64_t last_outage_ts;   // початок останнього відключення; світла немає — попереднього. 0 — немає в журналі
+};
+void power_log_info(PowerLogInfo *out);
+
 void log_heap(const char *where);
 
 // З якого часу поточний стан мережі: "12.12.2026 00:50" / "час уточнюється" / "невідомо (…)"

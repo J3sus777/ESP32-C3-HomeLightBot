@@ -9,6 +9,7 @@
 #include "hlb_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "app_state.h"
@@ -16,6 +17,7 @@
 #include "config.h"
 #include "esp_system.h"
 #include "net_info.h"
+#include "power_log.h"
 #include "serial_cmd.h"
 #include "storage.h"
 #include "telegram.h"
@@ -43,6 +45,24 @@ static int64_t s_before_pend_off = 0;
 static int64_t s_before_pend_on = -1;
 static TgEvent s_hold;                 // сповіщення, що чекає підтвердження
 static int64_t s_hold_until = 0;       // esp_timer; 0 — нічого не чекаємо
+static bool s_hold_frozen = false;     // зміна сталася під час паузи власника
+
+// Журнал: пише лише power_task, читає ще й telegram — під s_log_mtx
+static SemaphoreHandle_t s_log_mtx;
+static PowerLog s_log;
+struct LogPend {
+    LogState st;
+    int64_t ts;
+    int64_t mono;
+};
+static LogPend s_log_pend[32];         // зміни, що чекають на синхронізацію годинника
+static size_t s_log_pend_n = 0;
+static PlogBoot s_boot;                // стан під час запуску: запишемо, коли знатимемо час
+static int64_t s_boot_mono = 0;
+static bool s_boot_wait = false;
+static bool s_was_frozen = false;
+static int64_t s_log_retry = -1;       // esp_timer: коли повторити невдалий запис у NVS, -1 — усе збережено
+static int64_t s_alive_next = 0;       // esp_timer: коли знову записати alive_ts
 
 void log_heap(const char *where)
 {
@@ -135,6 +155,94 @@ static TgEvent make_event(TgEventType type, int64_t ts, int64_t mono, int64_t pr
     return ev;
 }
 
+static void log_push(LogState st, int64_t ts, int64_t mono)
+{
+    constexpr size_t kMax = sizeof(s_log_pend) / sizeof(s_log_pend[0]);
+    if (s_log_pend_n == kMax) {   // губимо найстаріше відключення цілком: вимкнення і появу світла
+        memmove(s_log_pend, s_log_pend + 2, (kMax - 2) * sizeof(s_log_pend[0]));
+        s_log_pend_n -= 2;
+    }
+    s_log_pend[s_log_pend_n++] = {st, ts, mono};
+}
+
+// Дописати в журнал усе, що сталося, — щойно відомий час
+static void log_flush()
+{
+    if (!time_is_synced()) {
+        return;
+    }
+    bool changed = false;
+    if (s_boot_wait || s_log_pend_n) {
+        xSemaphoreTake(s_log_mtx, portMAX_DELAY);
+        const size_t n = s_log.n;
+        const uint32_t last = n ? s_log.rec[n - 1] : 0;
+        if (s_boot_wait) {
+            s_boot.boot_ts = time_resolve(0, s_boot_mono);
+            plog_boot(s_log, s_boot);
+            s_boot_wait = false;
+        }
+        for (size_t i = 0; i < s_log_pend_n; i++) {
+            plog_add(s_log, s_log_pend[i].st, time_resolve(s_log_pend[i].ts, s_log_pend[i].mono));
+        }
+        s_log_pend_n = 0;
+        changed = s_log.n != n || (s_log.n && s_log.rec[s_log.n - 1] != last);
+        xSemaphoreGive(s_log_mtx);
+    }
+    const int64_t now = esp_timer_get_time();
+    if (changed || (s_log_retry >= 0 && now >= s_log_retry)) {
+        s_log_retry = storage_save_log(s_log.rec, s_log.n) == ESP_OK ? -1 : now + 60 * 1000000LL;
+    }
+}
+
+static LogState log_last()
+{
+    return s_log_pend_n ? s_log_pend[s_log_pend_n - 1].st : s_log.n ? plog_state(s_log.rec[s_log.n - 1]) : LogState::NoData;
+}
+
+static void log_poll()
+{
+    log_flush();
+    const bool frozen = telegram_stats_frozen();
+    if (frozen) {
+        s_was_frozen = true;
+    } else if (s_was_frozen && !s_hold_until) {   // пауза закінчилася — далі знову рахуємо
+        s_was_frozen = false;
+        PowerState st;
+        state_get_power(&st);
+        if (!st.power_on && log_last() == LogState::NoData) {
+            st.stats.outage_cnt++;   // світло зникло під час паузи: у журналі відключення починається зараз
+            state_set_power(st);
+            storage_save_stats(st.stats);
+        }
+        log_push(st.power_on ? LogState::On : LogState::Off, now_ts_or_zero(), esp_timer_get_time());
+        log_flush();
+    }
+    const int64_t now = esp_timer_get_time();
+    if (time_is_synced() && now >= s_alive_next) {
+        s_alive_next = now + static_cast<int64_t>(cfg::kAliveSaveMs) * 1000;
+        storage_save_alive(static_cast<int64_t>(time(nullptr)));
+    }
+}
+
+void power_log_info(PowerLogInfo *out)
+{
+    PowerState st;
+    state_get_power(&st);
+    const int64_t now = static_cast<int64_t>(time(nullptr));
+    const int64_t today = plog_day_start(now);
+    xSemaphoreTake(s_log_mtx, portMAX_DELAY);
+    out->today = plog_count(s_log, today, now);
+    out->month = plog_count(s_log, plog_month_start(now), now);
+    out->last_outage_ts = plog_last_outage(s_log, st.power_on);
+    // Світло щойно зникло, зміна ще підтверджується
+    if (!st.power_on && s_log.n && plog_state(s_log.rec[s_log.n - 1]) == LogState::On &&
+        time_resolve(st.stats.off_ts, st.off_mono_us) >= today) {
+        out->today++;
+        out->month++;
+    }
+    xSemaphoreGive(s_log_mtx);
+}
+
 // Світло з'явилося: поки сповіщення не розіслано, відключення зберігаємо — плата може перезапуститися
 static void remember_unsent(const TgEvent &ev)
 {
@@ -170,6 +278,7 @@ static void hold_event(const TgEvent &ev, const PowerState &before)
 {
     s_before = before;
     s_hold = ev;
+    s_hold_frozen = telegram_stats_frozen();
     s_hold_until = esp_timer_get_time() + static_cast<int64_t>(cfg::kConfirmMs) * 1000;
 }
 
@@ -195,7 +304,7 @@ static void record_outage(PowerState &st, int64_t ts, int64_t mono)
     st.stats.off_ts = ts;
     st.stats.outage_flag = 2;   // 1 стане, коли сповіщення розішлють
     if (telegram_stats_frozen()) {
-        ESP_LOGI(TAG, "Пауза (/pause) — відключення не рахуємо в статистиці");
+        ESP_LOGI(TAG, "Пауза — відключення не рахуємо в статистиці");
     } else {
         st.stats.outage_cnt++;
     }
@@ -300,22 +409,33 @@ static void fix_timestamps()
 
 static void handle_clear()
 {
-    if (!s_clear_req.exchange(false)) {
-        return;
+    if (s_hold_until || !s_clear_req.exchange(false)) {
+        return;   // зміна ще підтверджується — очистимо за кілька секунд
     }
     PowerState st;
     state_get_power(&st);
-    st.stats.outage_cnt = 0;
+    // Поточне відключення (якщо триває) не забуваємо: воно лишається зі справжнім початком
+    st.stats.outage_cnt = st.power_on ? 0 : 1;
     st.stats.last_out_s = 0;
-    s_before.stats.outage_cnt = 0;   // якщо блимання скасує останню зміну
-    s_before.stats.last_out_s = 0;
-    // Поточне відключення (якщо триває) не забуваємо, щоб порахувати його тривалість
+    s_pend_off_ts = 0;
     if (st.power_on) {
         st.stats.off_ts = 0;
         st.stats.outage_flag = 0;
     }
     state_set_power(st);
     storage_save_stats(st.stats);
+    // Журнал — заново з поточного стану
+    xSemaphoreTake(s_log_mtx, portMAX_DELAY);
+    s_log.n = 0;
+    xSemaphoreGive(s_log_mtx);
+    s_log_pend_n = 0;
+    s_boot_wait = false;
+    if (st.power_on) {
+        log_push(LogState::On, now_ts_or_zero(), esp_timer_get_time());
+    } else {
+        log_push(LogState::Off, st.stats.off_ts, st.off_lost ? st.boot_mono_us : st.off_mono_us);
+    }
+    log_flush();
     ESP_LOGI(TAG, "Статистику очищено");
 }
 
@@ -452,12 +572,15 @@ static void power_task(void *)
 
         if (s_hold_until && esp_timer_get_time() >= s_hold_until) {
             s_hold_until = 0;
-            if (s_hold.type == TgEventType::PowerOn) {
+            const bool on = s_hold.type == TgEventType::PowerOn;
+            if (on) {
                 remember_unsent(s_hold);
             }
+            log_push(s_hold_frozen ? LogState::NoData : on ? LogState::On : LogState::Off, s_hold.ts, s_hold.mono_us);
             telegram_post(s_hold);
         }
         fix_timestamps();
+        log_poll();
         handle_clear();
         handle_told();
         if (s_resend.exchange(false)) {
@@ -500,8 +623,31 @@ void power_monitor_start()
     const esp_reset_reason_t why = esp_reset_reason();
     const bool was_unpowered = why == ESP_RST_POWERON || why == ESP_RST_BROWNOUT;
 
+    s_log_mtx = xSemaphoreCreateMutex();
+    configASSERT(s_log_mtx);
+    s_log.n = storage_load_log(s_log.rec, kLogMax);
+    s_was_frozen = telegram_stats_frozen();
+    s_boot.on = s_stable_on;
+    s_boot.frozen = s_was_frozen;
+    s_boot.flag = stats.outage_flag;
+    s_boot.off_ts = stats.off_ts;
+    s_boot.on_ts = stats.on_ts;
+    storage_load_alive(&s_boot.alive_ts);
+    s_boot_mono = mono;
+    s_boot_wait = true;
+
     // Відключення, про які не встигли повідомити до перезапуску
     s_unsent_n = storage_load_unsent(s_unsent);
+    if (!stats.outage_flag && stats.off_ts > 0 && stats.on_ts > stats.off_ts && s_log.n &&
+        plog_state(s_log.rec[s_log.n - 1]) == LogState::Off && stats.on_ts > plog_ts(s_log.rec[s_log.n - 1]) &&
+        !s_was_frozen && (s_unsent_n == 0 || s_unsent[s_unsent_n - 1].on_ts < stats.on_ts - 5)) {
+        // Плата перезапустилася, поки поява світла підтверджувалася: про неї ще не сповіщали
+        TgEvent ev = {};
+        ev.off_ts = stats.off_ts;
+        ev.ts = stats.on_ts;
+        ev.mono_us = ev.off_mono_us = -1;
+        remember_unsent(ev);
+    }
     post_unsent();
 
     if (stats.outage_flag && s_stable_on) {
@@ -563,6 +709,7 @@ void power_monitor_start()
         }
     }
 
+    s_boot.since_ts = st.since_ts;
     xTaskCreate(power_task, "power", cfg::kPowerTaskStack, nullptr, cfg::kPowerTaskPrio, nullptr);
 }
 

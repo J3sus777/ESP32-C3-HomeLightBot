@@ -22,6 +22,8 @@ static constexpr const char *kKeyOutCnt = "outage_cnt";
 static constexpr const char *kKeyOffTs = "off_ts";
 static constexpr const char *kKeyOnTs = "on_ts";
 static constexpr const char *kKeyUnsent = "unsent";
+static constexpr const char *kKeyLog = "power_log";
+static constexpr const char *kKeyAlive = "alive_ts";
 static constexpr const char *kKeyOutFlag = "outage_flag";
 static constexpr const char *kKeyLastOut = "last_out_s";
 static constexpr const char *kKeySchedGrp = "sched_grp";
@@ -206,6 +208,43 @@ esp_err_t storage_save_unsent(const OutageRec *in, size_t n)
     }
     return err;
 }
+
+size_t storage_load_log(uint32_t *out, size_t max)
+{
+    NvsSession s(NVS_READONLY);
+    size_t len = max * sizeof(uint32_t);
+    if (s.err() != ESP_OK) {
+        return 0;
+    }
+    const esp_err_t err = nvs_get_blob(s.h(), kKeyLog, out, &len);
+    if (err != ESP_OK) {
+        if (err != ESP_ERR_NVS_NOT_FOUND) {
+            ESP_LOGE(TAG, "Не вдалося прочитати журнал: %s", esp_err_to_name(err));
+        }
+        return 0;
+    }
+    return len / sizeof(uint32_t);
+}
+
+esp_err_t storage_save_log(const uint32_t *in, size_t n)
+{
+    NvsSession s(NVS_READWRITE);
+    esp_err_t err = s.err();
+    if (err == ESP_OK) {
+        err = nvs_set_blob(s.h(), kKeyLog, in, n * sizeof(uint32_t));
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(s.h());
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Не вдалося зберегти журнал: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
+esp_err_t storage_load_alive(int64_t *ts) { return storage_get_i64(kKeyAlive, ts); }
+
+esp_err_t storage_save_alive(int64_t ts) { return storage_set_i64(kKeyAlive, ts); }
 
 static esp_err_t load_hash(const char *kh, const char *ks, uint8_t hash[kPwHashLen], uint8_t salt[kPwSaltLen])
 {

@@ -44,6 +44,13 @@ esp_err_t storage_save_stats(const OutageStats &in);
 size_t storage_load_unsent(OutageRec out[kUnsentMax]);   // скільки записів прочитано
 esp_err_t storage_save_unsent(const OutageRec *in, size_t n);
 
+// Журнал світла (записи power_log.h)
+size_t storage_load_log(uint32_t *out, size_t max);   // скільки записів прочитано
+esp_err_t storage_save_log(const uint32_t *in, size_t n);
+// Коли плата востаннє точно працювала (Unix-час, 0 — невідомо)
+esp_err_t storage_load_alive(int64_t *ts);
+esp_err_t storage_save_alive(int64_t ts);
+
 // Повертає ESP_ERR_NVS_NOT_FOUND, якщо пароль ще не задано
 esp_err_t storage_load_password(uint8_t hash[kPwHashLen], uint8_t salt[kPwSaltLen]);
 esp_err_t storage_save_password(const uint8_t hash[kPwHashLen], const uint8_t salt[kPwSaltLen]);
