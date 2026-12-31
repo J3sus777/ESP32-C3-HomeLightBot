@@ -85,7 +85,7 @@ input:focus,select:focus{border-color:#5ea8ff;background:#141b24;box-shadow:0 0 
 <div class="row"><span>Кількість відключень</span><span id="outages"></span></div>
 <div class="row"><span>Останнє відключення</span><span id="last"></span></div>
 <div class="row"><span>Поточний час</span><span id="time"></span></div>
-<div class="row"><span>Літній час</span><span id="dst"></span></div>
+<div class="row"><span>Зараз час</span><span id="dst"></span></div>
 <div class="row" id="dstnrow"><span id="dstnl">Наступний перехід на літній час</span><span id="dstn"></span></div>
 <button class="btn sec" id="clear">Очистити статистику</button>
 <div class="msg" id="stm"></div>
@@ -135,15 +135,15 @@ input:focus,select:focus{border-color:#5ea8ff;background:#141b24;box-shadow:0 0 
 <label>Ключ (PING_KEY)</label>
 <input type="password" name="key" id="pkey" maxlength="64" autocomplete="off" placeholder="лише латинські літери й цифри">
 <label>Періодичність ping кожні Х сек.</label>
-<input type="number" name="interval" id="pint" min="120" max="1800" step="1" inputmode="numeric" required>
+<input type="number" name="interval" id="pint" min="120" max="300" step="1" inputmode="numeric" required>
 <div class="muted" id="pinth"></div>
 <input type="submit" class="btn" value="ЗБЕРЕГТИ">
 </form>
 <button class="btn sec" id="ptest">Перевірити зв'язок зараз</button>
 <button class="btn sec" id="poff">Вимкнути синхронізацію з Cloudflare</button>
 <div class="msg" id="pgm"></div>
-<p class="muted">Плата пінгує Worker із заданою періодичністю (від 120 сек. = 2 хв до 1800 сек. = 30 хв;
-частіше — перевищить безкоштовний ліміт Cloudflare). Якщо пінгу немає годину (немає світла,
+<p class="muted">Плата пінгує Worker із заданою періодичністю (від 120 сек. = 2 хв до 300 сек. = 5 хв;
+частіше — перевищить безкоштовний ліміт Cloudflare). Якщо пінгу немає 15 хв (немає світла,
 інтернету чи плата зависла), Worker сам надішле сповіщення в Telegram окремим ботом. Як налаштувати
 Worker — cloudflare_algoritm.md у проєкті. Порожнє поле ключа — не змінювати.</p>
 </div>
@@ -249,7 +249,7 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 </form>
 <button class="btn sec hidden" id="pinrst">Скинути PIN-код</button>
 <div class="msg" id="pinm"></div>
-<p class="muted">PIN-код потрібен для команд /queue (зміна черги) і /reboot (перезавантаження) у Telegram — лише
+<p class="muted">PIN-код потрібен для команд /queue, /region, /pause, /resume і /reboot у Telegram — лише
 власнику. Він окремий від пароля веб-інтерфейсу. Після скидання ці команди не працюють, доки не задасте новий.</p>
 </div>
 <div class="card" id="logoutc"><button class="btn sec" id="logout">Вийти</button></div>
@@ -399,7 +399,7 @@ async function refresh(){
   const kb=b=>Math.floor(b/1024)+' КБ',used=s.heap_total-s.heap;
   set('heap','зайнято '+kb(used)+' з '+kb(s.heap_total)+' ('+Math.floor(used*100/s.heap_total)+'%)');
   set('heapblk',kb(s.heap_blk));set('heapmin',kb(s.heap_min));set('uptime',s.uptime);set('ntp',s.ntp);
-  set('dst',s.dst===1?'Автоматичний перехід виконано':s.dst===0?'Автоматичний перехід не виконано':'невідомо (час не синхронізовано)');
+  set('dst',s.dst===1?'літній':s.dst===0?'зимовий':'невідомо (час не синхронізовано)');
   $('dstnrow').classList.toggle('hidden',!s.dst_next);
   set('dstnl','Наступний перехід на '+(s.dst_to_summer?'літній':'зимовий')+' час');set('dstn',s.dst_next||'—');set('fw',s.fw);
   $('tgwarn').classList.toggle('hidden',s.tg);
@@ -438,7 +438,7 @@ $('pgf').onsubmit=async e=>{e.preventDefault();
 };
 $('ptest').onclick=async()=>{try{const j=await api('/api/ping/test',{});
  msg('pgm',j.ok?'Перевіряю зв\'язок…':j.error,j.ok);if(j.ok)pingResult();}catch(x){}};
-$('poff').onclick=async()=>{if(!await ask('Вимкнути синхронізацію з Cloudflare?\nПлата перестане пінгувати Worker — через годину він вирішить, що зв\'язку немає, і надішле сповіщення.'))return;
+$('poff').onclick=async()=>{if(!await ask('Вимкнути синхронізацію з Cloudflare?\nПлата перестане пінгувати Worker — через 15 хв він вирішить, що зв\'язку немає, і надішле сповіщення.'))return;
  try{const j=await api('/api/ping',{url:'',key:''});
   msg('pgm',j.ok?'Синхронізацію з Cloudflare вимкнено':j.error,j.ok);loadPing();refresh();}catch(x){}};
 $('tgf').onsubmit=async e=>{e.preventDefault();
@@ -498,7 +498,7 @@ $('onow').onclick=async()=>{if(!await ask('Оновити прошивку за�
 $('ocan').onclick=async()=>{if(!await ask('Скасувати заплановане оновлення?'))return;
  try{const j=await api('/api/ota/cancel',{});if(j.ok){msg('om','Оновлення скасовано',true);loadOta();}else msg('om',j.error,false);}catch(x){}};
 async function loadPin(){try{const p=await api('/api/tgpin');
- set('pinst',p.pin_set?'задано ✅':'не задано — /queue і /reboot вимкнені');$('pinrst').classList.toggle('hidden',!p.pin_set);}catch(e){}}
+ set('pinst',p.pin_set?'задано ✅':'не задано — керування з Telegram вимкнено');$('pinrst').classList.toggle('hidden',!p.pin_set);}catch(e){}}
 $('pinf').onsubmit=async e=>{e.preventDefault();
  try{const j=await api('/api/tgpin',{pin:$('tgpin').value});$('tgpin').value='';
   if(j.ok){msg('pinm','PIN-код збережено ✅',true);loadPin();}else msg('pinm',j.error,false);}catch(x){}};

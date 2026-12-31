@@ -108,6 +108,11 @@ struct RestoreVerdict {
 RestoreVerdict schedule_classify_restore(int64_t off_ts, int64_t on_ts);
 
 // Відключення дня (0 — сьогодні, 1 — завтра): "04:00–08:30, …". false — графіка немає.
-bool schedule_day_text(int day_offset, char *buf, size_t size);
+// off_min — скільки хвилин без світла за день (0 — відключень немає)
+bool schedule_day_text(int day_offset, char *buf, size_t size, int *off_min = nullptr);
+// Те саме до останньої зміни графіка — для «Було: …»; false — не змінювався
+bool schedule_old_day_text(int day_offset, char *buf, size_t size);
+// Чи має за графіком не бути світла в момент ts; until — до якого часу (0 — невідомо)
+bool schedule_in_off_block(int64_t ts, int64_t *until);
 // Наступне відключення після ts (поточне пропускається); end = 0 — кінець невідомий.
 bool schedule_next_off(int64_t ts, int64_t *start, int64_t *end, bool *possible = nullptr);

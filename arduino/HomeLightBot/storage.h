@@ -18,9 +18,17 @@ struct TelegramSettings {
 struct OutageStats {
     uint32_t outage_cnt;   // кількість відключень
     int64_t off_ts;        // Unix-час останнього відключення (0 — невідомо)
-    uint8_t outage_flag;   // відключення зафіксовано, відновлення ще ні
+    int64_t on_ts;         // Unix-час останньої появи світла (0 — невідомо)
+    uint8_t outage_flag;   // 0 — світло є; 1 — немає, і про це вже повідомили; 2 — немає, ще не повідомили
     uint32_t last_out_s;   // тривалість останнього відключення, с
 };
+
+// Відключення, про які ще не вдалося повідомити (не було інтернету): список переживає перезапуск
+struct OutageRec {
+    int64_t off_ts;
+    int64_t on_ts;
+};
+constexpr size_t kUnsentMax = 12;
 
 constexpr size_t kPwHashLen = 32;
 constexpr size_t kPwSaltLen = 16;
@@ -33,6 +41,8 @@ esp_err_t storage_clear_telegram();
 
 esp_err_t storage_load_stats(OutageStats *out);
 esp_err_t storage_save_stats(const OutageStats &in);
+size_t storage_load_unsent(OutageRec out[kUnsentMax]);   // скільки записів прочитано
+esp_err_t storage_save_unsent(const OutageRec *in, size_t n);
 
 // Повертає ESP_ERR_NVS_NOT_FOUND, якщо пароль ще не задано
 esp_err_t storage_load_password(uint8_t hash[kPwHashLen], uint8_t salt[kPwSaltLen]);

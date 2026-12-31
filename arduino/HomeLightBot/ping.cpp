@@ -278,7 +278,7 @@ void ping_poll()
     if (!g_have_ip) {
         return;   // спробуємо, щойно з'явиться мережа (через 10 с)
     }
-    char err[72] = "";
+    char err[160] = "";
     bool ok = false;
     if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < cfg::kSchedMinFreeBlock) {
         snprintf(err, sizeof(err), "мало пам'яті для TLS");

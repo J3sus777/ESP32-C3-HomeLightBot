@@ -20,6 +20,8 @@ static constexpr const char *kKeyPinHash = "pin_hash";
 static constexpr const char *kKeyPinSalt = "pin_salt";
 static constexpr const char *kKeyOutCnt = "outage_cnt";
 static constexpr const char *kKeyOffTs = "off_ts";
+static constexpr const char *kKeyOnTs = "on_ts";
+static constexpr const char *kKeyUnsent = "unsent";
 static constexpr const char *kKeyOutFlag = "outage_flag";
 static constexpr const char *kKeyLastOut = "last_out_s";
 static constexpr const char *kKeySchedGrp = "sched_grp";
@@ -145,6 +147,7 @@ esp_err_t storage_load_stats(OutageStats *out)
     }
     nvs_get_u32(s.h(), kKeyOutCnt, &out->outage_cnt);
     nvs_get_i64(s.h(), kKeyOffTs, &out->off_ts);
+    nvs_get_i64(s.h(), kKeyOnTs, &out->on_ts);
     nvs_get_u8(s.h(), kKeyOutFlag, &out->outage_flag);
     nvs_get_u32(s.h(), kKeyLastOut, &out->last_out_s);
     return ESP_OK;
@@ -161,6 +164,9 @@ esp_err_t storage_save_stats(const OutageStats &in)
         err = nvs_set_i64(s.h(), kKeyOffTs, in.off_ts);
     }
     if (err == ESP_OK) {
+        err = nvs_set_i64(s.h(), kKeyOnTs, in.on_ts);
+    }
+    if (err == ESP_OK) {
         err = nvs_set_u8(s.h(), kKeyOutFlag, in.outage_flag);
     }
     if (err == ESP_OK) {
@@ -171,6 +177,32 @@ esp_err_t storage_save_stats(const OutageStats &in)
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Не вдалося зберегти статистику: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
+size_t storage_load_unsent(OutageRec out[kUnsentMax])
+{
+    NvsSession s(NVS_READONLY);
+    size_t len = kUnsentMax * sizeof(OutageRec);
+    if (s.err() != ESP_OK || nvs_get_blob(s.h(), kKeyUnsent, out, &len) != ESP_OK) {
+        return 0;
+    }
+    return len / sizeof(OutageRec);
+}
+
+esp_err_t storage_save_unsent(const OutageRec *in, size_t n)
+{
+    NvsSession s(NVS_READWRITE);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    esp_err_t err = n ? nvs_set_blob(s.h(), kKeyUnsent, in, n * sizeof(OutageRec)) : nvs_erase_key(s.h(), kKeyUnsent);
+    if (err == ESP_OK) {
+        err = nvs_commit(s.h());
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Не вдалося зберегти список відключень: %s", esp_err_to_name(err));
     }
     return err;
 }

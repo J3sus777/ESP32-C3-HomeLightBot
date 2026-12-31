@@ -30,6 +30,7 @@ constexpr bool kLedActiveLow = true;
 constexpr int kPowerThresholdRaw = 3000;      // АЦП >= 3000 — світло є
 constexpr uint32_t kPowerSampleMs = 200;      // період зчитування АЦП
 constexpr uint8_t kDebounceSamples = 3;       // однакових зчитувань поспіль для зміни стану
+constexpr uint32_t kConfirmMs = 10000;        // зміна протрималася стільки — сповіщаємо; менше — блимання
 constexpr int kMinValidYear = 2024;           // рік, з якого час вважається синхронізованим
 
 // ---------------- Кнопка BOOT ----------------
@@ -42,14 +43,19 @@ constexpr const char *kTgHost = "https://api.telegram.org";
 constexpr uint32_t kTgPollMs = 5000;              // опитування команд
 constexpr uint32_t kTgPollLowHeapMs = 30000;      // опитування команд при нестачі пам'яті
 constexpr uint32_t kTgRetryMs = 30000;            // повтор невдалого надсилання
-constexpr int kTgHttpTimeoutMs = 5000;
+constexpr int kTgHttpTimeoutMs = 15000;           // коротший дає дублі на слабкому інтернеті
 constexpr size_t kTgRxBufSize = 4096;             // буфер відповіді getUpdates
 constexpr size_t kTgTxBufSize = 2560;             // буфер тіла JSON sendMessage (текст + екранування)
 constexpr size_t kTgMsgSize = 2048;               // текст повідомлення (кирилиця — 2 байти на літеру)
 constexpr int kTgUpdatesLimit = 5;
-constexpr size_t kTgQueueLen = 10;
+constexpr size_t kTgQueueLen = 20;
 constexpr uint32_t kTgTaskStack = 7168;
-constexpr uint32_t kTgWaitSntpMs = 15000;         // чекати SNTP перед «час уточнюється»
+constexpr uint32_t kTgWaitSntpMs = 15000;         // чекати SNTP; далі час беремо із заголовка Date від Telegram
+constexpr int64_t kTgCmdMaxAgeSec = 5 * 60;       // старіші команди (чекали, поки не було зв'язку) пропускаємо
+constexpr int64_t kTgLateSec = 60;                // сповіщення про світло чекало довше — пишемо причину
+constexpr uint32_t kTgQuestionGapMs = 10000;      // «Світло?» у групі: одна відповідь на всіх
+constexpr int kQuietFromHour = 23;                // графік і службові — без звуку вночі
+constexpr int kQuietToHour = 7;
 
 // ---------------- Пам'ять ----------------
 constexpr size_t kLowHeapBytes = 25 * 1024;       // поріг «мало пам'яті»
@@ -81,18 +87,18 @@ constexpr uint32_t kTgPinLockSec = 30 * 60;     // блокування адмі
 // Захист від спаму: забагато команд за хвилину — блокування на 30 хв
 constexpr int kTgSpamLimit = 10;
 constexpr uint32_t kTgSpamWindowSec = 60;
-constexpr uint32_t kTgSpamBlockSec = 30 * 60;
+constexpr uint32_t kTgSpamBlockSec = 5 * 60;
 constexpr uint32_t kSessionTtlSec = 24 * 3600;
 constexpr size_t kMaxSessions = 3;
 constexpr const char *kSessionCookie = "lw_sid";
 
 // ---------------- Графік відключень ДТЕК ----------------
-// Графік — з дзеркала github.com/Baskerville42/outage-data-ua (сайт ДТЕК блокує ботів)
+// Графік — з дзеркала github.com/uapowerguardkit/outage-data-ua (сайт ДТЕК блокує ботів)
 constexpr const char *kSchedHost = "raw.githubusercontent.com";   // для діагностики DNS
 // Адреса: kSchedUrlBase + регіон + ".json" (kyiv: черги 1.1…60.1, kyiv-region: 1.1…6.2)
-constexpr const char *kSchedUrlBase = "https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/";
+constexpr const char *kSchedUrlBase = "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/";
 constexpr const char *kSchedDefaultRegion = "kyiv-region";   // якщо розташування ще не вибрано
-constexpr const char *kSchedDefaultGroup = "6.1";      // якщо черга ще не задана у веб-інтерфейсі
+constexpr const char *kSchedDefaultGroup = "";         // чергу не вибрано — про графік мовчимо, а не вгадуємо
 constexpr uint32_t kSchedRefreshMs = 30 * 60 * 1000;   // оновлення графіка
 constexpr uint32_t kSchedRetryMs = 5 * 60 * 1000;      // повтор після помилки
 // Telegram-канал ДТЕК — друге джерело про аварійні / екстрені відключення
@@ -139,7 +145,8 @@ constexpr int kApMaxClients = 2;
 
 // ---------------- Час ----------------
 constexpr const char *kTimezone = "EET-2EEST,M3.5.0/3,M10.5.0/4";
-constexpr const char *kNtpServers[] = {"pool.ntp.org", "time.google.com", "time.cloudflare.com"};
+// Ядро Arduino має 3 слоти NTP (CONFIG_LWIP_SNTP_MAX_SERVERS), слот 0 — від DHCP: тут не більше двох
+constexpr const char *kNtpServers[] = {"pool.ntp.org", "time.google.com"};
 constexpr size_t kNtpServerCount = sizeof(kNtpServers) / sizeof(kNtpServers[0]);
 // Сповіщення, якщо час не вдається отримати з NTP стільки часу (і далі з тим самим інтервалом)
 constexpr int64_t kNtpAlertSec = 7LL * 24 * 3600;
@@ -158,7 +165,7 @@ constexpr const char *kNvsNamespace = "lw";
 // Бот Cloudflare (cloudflare_algoritm.md). Ліміт KV — 1000 записів/добу, тож пінг не частіше 2 хв
 constexpr uint32_t kPingIntervalDefaultMs = 5 * 60 * 1000;   // пінг за замовчуванням (змінюється у веб-інтерфейсі)
 constexpr uint32_t kPingIntervalMinMs = 2 * 60 * 1000;       // ліміт KV: 1000 записів на добу
-constexpr uint32_t kPingIntervalMaxMs = 30 * 60 * 1000;      // Worker сповіщає після 60 хв без пінгу
+constexpr uint32_t kPingIntervalMaxMs = 5 * 60 * 1000;       // Worker сповіщає після 15 хв без пінгу
 constexpr uint32_t kPingRetrySec = 60;          // повтор після помилки (у KV пише лише успішний пінг)
 constexpr int kPingHttpTimeoutMs = 10000;
 constexpr size_t kPingUrlMaxLen = 120;

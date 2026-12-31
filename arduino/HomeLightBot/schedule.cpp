@@ -24,6 +24,7 @@
 #include "dtek_channel.h"
 #include "ota.h"
 #include "ping.h"
+#include "power_monitor.h"
 #include "storage.h"
 #include "telegram.h"
 #include "time_sync.h"
@@ -57,6 +58,7 @@ constexpr uint32_t kCacheVersion = 2;
 SemaphoreHandle_t s_mtx;
 TaskHandle_t s_task;
 Cache s_cache;                    // під s_mtx
+Cache s_old;                      // під s_mtx: графік до останньої зміни (для «Було: …»)
 char s_group[kSchedGroupLen];     // під s_mtx; "" — синхронізацію вимкнено
 char s_region[kSchedRegionLen];   // під s_mtx; "" — синхронізацію вимкнено
 uint32_t s_gen;                   // під s_mtx; змінюється з кожною зміною черги
@@ -397,8 +399,10 @@ void log_dns(const char *host)
 Sax s_sax;            // лише задача sched
 char s_chunk[1024];   // лише задача sched
 
-bool fetch(const char *region, const char *group, Cache *out, char *err, size_t err_size)
+// parsed — файл прочитано повністю (банер дійсний, навіть якщо графіка в ньому немає)
+bool fetch(const char *region, const char *group, Cache *out, char *err, size_t err_size, bool *parsed)
 {
+    *parsed = false;
     char gpv[12];
     snprintf(gpv, sizeof(gpv), "GPV%s", group);
     s_sax.reset(gpv);
@@ -440,10 +444,12 @@ bool fetch(const char *region, const char *group, Cache *out, char *err, size_t 
                 snprintf(err, err_size, "завантаження обірвалося (%u Б)", (unsigned)total);
             } else if (!s_sax.ok()) {
                 snprintf(err, err_size, "не вдалося розібрати графік");
-            } else if (s_sax.ndays == 0) {
-                snprintf(err, err_size, "черги %s немає в графіку", group);
             } else {
-                ok = true;
+                *parsed = true;
+                ok = s_sax.ndays > 0;
+                if (!ok) {
+                    snprintf(err, err_size, "графік черги %s ще не опублікували", group);
+                }
             }
         }
     }
@@ -526,9 +532,10 @@ bool is_off(uint8_t s) { return s == kOff || s == kMaybe; }
 int64_t block_end(int64_t ts, int64_t *known = nullptr)
 {
     int64_t t = slot_start(ts);
+    const uint8_t kind = slot_at(t);   // «вимкнуть» і «можливо вимкнуть» — різні проміжки
     for (int i = 0; i < kHalves * kDays; i++, t += kHalfSec) {
         uint8_t s = slot_at(t);
-        if (s == kOn) {
+        if (s != kind && s != kNone) {
             return t;
         }
         if (s == kNone) {
@@ -546,8 +553,7 @@ int64_t block_start(int64_t ts)
 {
     int64_t t = slot_start(ts);
     for (int i = 0; i < kHalves * kDays; i++) {
-        uint8_t prev = slot_at(t - kHalfSec);
-        if (prev == kOn || prev == kNone) {
+        if (slot_at(t - kHalfSec) != slot_at(t)) {
             return t;   // до відомого графіка — рахуємо від його початку
         }
         t -= kHalfSec;
@@ -567,14 +573,17 @@ esp_err_t notify_task()
 // Попередження за kSchedRemindSec до відключення (коли світло є); кожен блок — один раз.
 void check_reminder()
 {
-    static int64_t s_reminded_start = 0;
+    static int64_t s_reminded_start = -1;   // -1 — ще не прочитано з NVS
+    if (s_reminded_start < 0) {
+        storage_get_i64("sched_remind", &s_reminded_start);
+    }
     if (!time_is_synced() || s_emerg.load() != 0) {
         return;   // під час аварійних / екстрених відключень графік не діє
     }
     PowerState st;
     state_get_power(&st);
-    if (!st.power_on) {
-        return;
+    if (!st.power_on || power_state_age_s(st) < static_cast<int64_t>(cfg::kConfirmMs / 1000) + 10) {
+        return;   // світла немає або щойно дали — спершу сповіщення про це
     }
     int64_t now = time(nullptr);
     int64_t start = 0;
@@ -588,6 +597,7 @@ void check_reminder()
         return;
     }
     s_reminded_start = start;
+    storage_set_i64("sched_remind", start);
     TgEvent ev = {};
     ev.type = TgEventType::Reminder;
     ev.lost_boot_mono_us = -1;
@@ -630,7 +640,14 @@ uint8_t detect_changes(const Cache &old, const Cache &fresh)
         if (!b) {
             continue;
         }
-        if (a && memcmp(a->half, b->half, sizeof(a->half)) != 0) {
+        int from = 0;   // сьогодні — лише від поточної півгодини: минулі години вже не цікаві
+        if (off == 0) {
+            time_t t = static_cast<time_t>(now);
+            struct tm tm;
+            localtime_r(&t, &tm);
+            from = tm.tm_hour * 2 + (tm.tm_min >= 30 ? 1 : 0);
+        }
+        if (a && memcmp(a->half + from, b->half + from, sizeof(a->half) - from) != 0) {
             flags |= off == 0 ? kSchedChangeToday : kSchedChangeTomorrow;
         } else if (!a && off == 1) {
             flags |= kSchedNewTomorrow;
@@ -656,26 +673,11 @@ void utf8_trim(char *s)
     }
 }
 
-bool has_any(const char *s, const char *const *words)
-{
-    for (; *words; words++) {
-        if (strstr(s, *words)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // «…запроваджені аварійні / екстрені відключення» -> біти; «скасовано» — нічого не діє
 uint8_t classify_banner(const char *s)
 {
-    static const char *const kCancel[] = {"скасов", "Скасов", "СКАСОВ", "відмін", "Відмін", "ВІДМІН", nullptr};
-    static const char *const kAvar[] = {"аварійн", "Аварійн", "АВАРІЙН", nullptr};
-    static const char *const kExtra[] = {"екстрен", "Екстрен", "ЕКСТРЕН", nullptr};
-    if (!s[0] || has_any(s, kCancel)) {
-        return 0;
-    }
-    return (has_any(s, kAvar) ? kSchedEmergAvar : 0) | (has_any(s, kExtra) ? kSchedEmergExtra : 0);
+    return (dtek_text_signal(s, "аварійн") > 0 ? kSchedEmergAvar : 0) |
+           (dtek_text_signal(s, "екстрен") > 0 ? kSchedEmergExtra : 0);
 }
 
 // Банер ДТЕК з дзеркала; сповіщення надсилає update_emerg()
@@ -896,11 +898,13 @@ void check_daily()
     if (!time_is_synced()) {
         return;
     }
+    bool have_today;
     {
         Lock l;
         if (!s_group[0]) {
             return;
         }
+        have_today = find_day(s_cache, local_midnight(time(nullptr), 0)) != nullptr;
     }
     if (s_sent_day < 0) {
         storage_load_sched_daily(&s_sent_day);
@@ -917,7 +921,8 @@ void check_daily()
         s_force = true;   // завантажити графік перед щоденним повідомленням
         return;
     }
-    if (tm.tm_hour < cfg::kSchedDailyHour || tm.tm_hour >= cfg::kSchedDailyLastHour || s_sent_day == today) {
+    if (tm.tm_hour < cfg::kSchedDailyHour || tm.tm_hour >= cfg::kSchedDailyLastHour || s_sent_day == today ||
+        !have_today) {   // графіка ще немає — надішлемо, щойно завантажиться
         return;
     }
     s_sent_day = today;
@@ -1150,7 +1155,8 @@ void sched_task(void *)
         }
         char err[64] = "";
         xSemaphoreTake(g_tls_mutex, portMAX_DELAY);   // не тримаємо два TLS-з'єднання одночасно
-        bool ok = fetch(region, group, &fresh, err, sizeof(err));
+        bool parsed = false;
+        bool ok = fetch(region, group, &fresh, err, sizeof(err), &parsed);
         xSemaphoreGive(g_tls_mutex);
 
         bool save = false;
@@ -1164,6 +1170,9 @@ void sched_task(void *)
             } else if (ok) {
                 save = !same_content(s_cache, fresh);
                 changes = detect_changes(s_cache, fresh);
+                if (changes) {
+                    s_old = s_cache;
+                }
                 s_cache = fresh;
                 s_error[0] = '\0';
             } else {
@@ -1185,11 +1194,13 @@ void sched_task(void *)
                 ESP_LOGI(TAG, "Графік черги змінився (прапорці 0x%x) — сповіщення в Telegram", changes);
                 post_sched_event(TgEventType::SchedUpdate, changes);
             }
+        } else {
+            ESP_LOGW(TAG, "Графік черги %s не завантажено: %s", group, err);
+        }
+        if (parsed) {
             utf8_trim(s_sax.attention);
             process_banner(s_sax.attention);
             update_emerg(place);
-        } else {
-            ESP_LOGW(TAG, "Графік черги %s не завантажено: %s", group, err);
         }
         if (ok) {
             check_done(true, "графік черги %s завантажено з дзеркала (ДТЕК оновив: %s)", group, fresh.src_update);
@@ -1528,7 +1539,7 @@ SchedVerdict schedule_classify(int64_t ts)
     }
     // Фактично вимикають не секунда в секунду: дивимося і на сусідні моменти в межах допуску
     const int64_t tol = cfg::kSchedToleranceSec;
-    const int64_t probes[] = {ts, ts + tol, ts - tol};
+    const int64_t probes[] = {ts, ts + tol};   // раніше за графік — так; після його кінця світло вже мало бути
     for (int64_t p : probes) {
         uint8_t s = slot_at(p);
         if (s == kOff) {
@@ -1603,20 +1614,14 @@ RestoreVerdict schedule_classify_restore(int64_t off_ts, int64_t on_ts)
     return v;
 }
 
-bool schedule_day_text(int day_offset, char *buf, size_t size)
+// Під s_mtx: проміжки без світла з графіка c
+static bool day_text(const Cache &c, int day_offset, char *buf, size_t size, int *off_min)
 {
     buf[0] = '\0';
-    if (!time_is_synced()) {
-        return false;
+    if (off_min) {
+        *off_min = 0;
     }
-    Lock l;
-    int64_t mid = local_midnight(time(nullptr), day_offset);
-    const Day *day = nullptr;
-    for (const Day &d : s_cache.days) {
-        if (d.midnight != 0 && d.midnight == mid) {
-            day = &d;
-        }
-    }
+    const Day *day = find_day(c, local_midnight(time(nullptr), day_offset));
     if (!day) {
         return false;
     }
@@ -1626,14 +1631,17 @@ bool schedule_day_text(int day_offset, char *buf, size_t size)
             i++;
             continue;
         }
-        bool maybe = false;
         int j = i;
-        for (; j < kHalves && is_off(day->half[j]); j++) {
-            maybe = maybe || day->half[j] == kMaybe;
+        while (j < kHalves && day->half[j] == day->half[i]) {   // «можливо» — окремим проміжком
+            j++;
+        }
+        if (off_min) {
+            *off_min += (j - i) * 30;
         }
         int written = snprintf(buf + n, size - n, "%s%02d:%02d–%02d:%02d%s", n ? ", " : "", i / 2, (i % 2) * 30,
-                               j / 2, (j % 2) * 30, maybe ? " (можливо)" : "");
+                               j / 2, (j % 2) * 30, day->half[i] == kMaybe ? " (можливо)" : "");
         if (written < 0 || static_cast<size_t>(written) >= size - n) {
+            buf[n] = '\0';   // не вмістилося — без обрізаного хвоста
             break;
         }
         n += static_cast<size_t>(written);
@@ -1641,6 +1649,44 @@ bool schedule_day_text(int day_offset, char *buf, size_t size)
     }
     if (n == 0) {
         snprintf(buf, size, "відключень немає");
+    }
+    return true;
+}
+
+bool schedule_day_text(int day_offset, char *buf, size_t size, int *off_min)
+{
+    buf[0] = '\0';
+    if (!time_is_synced()) {
+        return false;
+    }
+    Lock l;
+    return day_text(s_cache, day_offset, buf, size, off_min);
+}
+
+bool schedule_old_day_text(int day_offset, char *buf, size_t size)
+{
+    buf[0] = '\0';
+    if (!time_is_synced()) {
+        return false;
+    }
+    Lock l;
+    return !strcmp(s_old.group, s_group) && !strcmp(s_old.region, s_region) && day_text(s_old, day_offset, buf, size, nullptr);
+}
+
+bool schedule_in_off_block(int64_t ts, int64_t *until)
+{
+    *until = 0;
+    Lock l;
+    if (!s_group[0] || ts <= 0 || !is_off(slot_at(ts))) {
+        return false;
+    }
+    int64_t t = slot_start(ts);
+    for (int i = 0; i < kHalves * kDays; i++, t += kHalfSec) {
+        const uint8_t s = slot_at(t);
+        if (!is_off(s)) {
+            *until = s == kOn ? t : 0;
+            break;
+        }
     }
     return true;
 }

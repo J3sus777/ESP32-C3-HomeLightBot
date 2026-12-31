@@ -128,8 +128,10 @@ int signal(const char *s, const char *stem)
 {
     static const char *const kSkip[] = {"під час", "можлив", "уникн",  "запобіг", "без ",  "ризик",
                                         "діяли",   "у разі", "якщо",   "чому",    nullptr};
-    static const char *const kEnd[] = {"скасов", "відмін", "припинен", "завершен", nullptr};
-    static const char *const kNot[] = {" не застосов", " не діють", " більше не", " вже не", nullptr};
+    // «скасовано» і «скасували», «припинено» і «припинили», «завершено» і «завершилися»
+    static const char *const kEnd[] = {"скасов",   "скасув",   "відмін",   "припинен",
+                                       "припинил", "завершен", "завершил", nullptr};
+    static const char *const kNot[] = {" не застосов", " не діють", " більше не", " вже не", " немає", nullptr};
     static const char kOff[] = "відключен";
     for (const char *p = s; (p = strstr(p, stem)); p += strlen(stem)) {
         const char *w = strstr(p, kOff);
@@ -213,6 +215,18 @@ uint32_t parse_iso(const char *t)
 }
 
 } // namespace
+
+void dtek_lower(const char *src, char *dst) { lower(src, dst); }
+
+int dtek_text_signal(const char *text, const char *stem)
+{
+    static char low[1024];   // лише задача sched
+    if (strlen(text) >= sizeof(low)) {
+        return 0;
+    }
+    lower(text, low);
+    return signal(low, stem);
+}
 
 const char *dtek_district_name(int n) { return n >= 1 && n <= kDtekDistricts ? kNames[n - 1] : ""; }
 

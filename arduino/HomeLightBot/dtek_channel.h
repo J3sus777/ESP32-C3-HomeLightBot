@@ -13,6 +13,11 @@ constexpr size_t kDtekPostLen = 600;   // уривок поста для спо�
 
 const char *dtek_district_name(int n);   // 1…7; "" — невідомий
 
+// Українські літери UTF-8 -> малі; dst — не коротший за src
+void dtek_lower(const char *src, char *dst);
+// Текст без назви місця (банер): 1 — відключення виду stem діють, -1 — скасовано, 0 — не згадано
+int dtek_text_signal(const char *text, const char *stem);
+
 struct DtekState {
     uint32_t on_ts[2][8];   // [0 — аварійні, 1 — екстрені][місце]: час останнього поста (0 — не діють)
 };

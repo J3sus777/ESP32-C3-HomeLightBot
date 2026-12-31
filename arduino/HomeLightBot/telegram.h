@@ -30,12 +30,12 @@ enum class TgEventType : uint8_t {
 struct TgEvent {
     TgEventType type;
     bool startup_power_on;  // для Startup: стан мережі під час запуску
-    bool deferred;          // надіслано із запізненням — додати примітку
+    bool was_unpowered;     // BatteryDead: плата була без живлення (а не просто перезапустилася)
     uint8_t sent_mask;      // біт 0 — chat_id, біт 1 — group_id (щоб не дублювати при повторі)
     int64_t ts;             // Unix-час події (0 — невідомо)
     int64_t mono_us;        // esp_timer події
-    int64_t off_ts;         // для PowerOn/BatteryDead: Unix-час відключення (0 — невідомо)
-    int64_t off_mono_us;    // esp_timer відключення, -1 — не в цьому завантаженні
+    int64_t off_ts;         // початок стану, що закінчився: PowerOn/BatteryDead — відключення, PowerOff — поява світла
+    int64_t off_mono_us;    // те саме за esp_timer, -1 — не в цьому завантаженні
     int64_t lost_boot_mono_us;  // PowerOn: початок відключення втрачено, відомий лише запуск (-1 — ні)
     int64_t lost_boot_ts;       // PowerOn: Unix-час того запуску (0 — невідомо)
     int64_t sched_start;    // Reminder: початок відключення; SchedDaily/SchedUpdate: північ дня події
@@ -70,7 +70,8 @@ void telegram_notify_settings_changed();
 
 // Пауза (/pause): сповіщення не надсилаються. 0 — немає паузи, INT64_MAX — до /resume
 int64_t telegram_pause_until();
-bool telegram_paused();   // пауза діє зараз (статистика відключень заморожена)
+bool telegram_paused();   // пауза діє зараз
+bool telegram_stats_frozen();   // пауза власника (планові роботи): відключення не рахуємо; оновлення — рахуємо
 // Пауза на час оновлення прошивки (без повідомлення). false — бот уже був на паузі
 bool telegram_pause_for_update(int64_t until);
 bool telegram_idle();     // черга сповіщень порожня

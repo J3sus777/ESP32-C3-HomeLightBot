@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <sys/time.h>
 
 #include "hlb_log.h"
 #include "esp_netif.h"
@@ -40,7 +41,7 @@ void time_sync_start()
 {
     // 0 — NTP-сервер від DHCP, далі — сервери з config.h
     esp_sntp_config_t sntp_cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(
-        cfg::kNtpServerCount, ESP_SNTP_SERVER_LIST(cfg::kNtpServers[0], cfg::kNtpServers[1], cfg::kNtpServers[2]));
+        cfg::kNtpServerCount, ESP_SNTP_SERVER_LIST(cfg::kNtpServers[0], cfg::kNtpServers[1]));
     sntp_cfg.server_from_dhcp = true;
     sntp_cfg.renew_servers_after_new_IP = true;
     sntp_cfg.index_of_first_server = 1;
@@ -148,8 +149,8 @@ int time_dst_active()
 const char *time_dst_text()
 {
     switch (time_dst_active()) {
-    case 1:  return "Автоматичний перехід виконано";
-    case 0:  return "Автоматичний перехід не виконано";
+    case 1:  return "так";
+    case 0:  return "ні, зимовий";
     default: return "невідомо (час ще не синхронізовано)";
     }
 }
@@ -227,38 +228,60 @@ void fmt_hhmm(int64_t ts, char *buf, size_t size)
 
 void fmt_duration(int64_t seconds, char *buf, size_t size)
 {
-    if (seconds < 0) {
-        seconds = 0;
+    if (seconds < 60) {
+        snprintf(buf, size, "менше хвилини");
+        return;
     }
-    unsigned days = static_cast<unsigned>(seconds / 86400);
-    unsigned hours = static_cast<unsigned>((seconds % 86400) / 3600);
-    unsigned minutes = static_cast<unsigned>((seconds % 3600) / 60);
-    unsigned secs = static_cast<unsigned>(seconds % 60);
-
-    size_t n = 0;
-    buf[0] = '\0';
-    auto add = [&](const char *fmt, unsigned v) {
-        if (n < size) {
-            int w = snprintf(buf + n, size - n, fmt, v);
-            if (w > 0) {
-                n += static_cast<size_t>(w);
-            }
+    const unsigned total = static_cast<unsigned>((seconds + 30) / 60);   // хвилини
+    const unsigned d = total / 1440;
+    const unsigned h = total % 1440 / 60;
+    const unsigned m = total % 60;
+    if (d > 0) {   // хвилини на добу вже не важливі
+        const char *w = d % 10 == 1 && d % 100 != 11                                   ? "день"
+                        : d % 10 >= 2 && d % 10 <= 4 && (d % 100 < 12 || d % 100 > 14) ? "дні"
+                                                                                       : "днів";
+        if (h > 0) {
+            snprintf(buf, size, "%u %s %u год", d, w, h);
+        } else {
+            snprintf(buf, size, "%u %s", d, w);
         }
-    };
-    if (days > 0) {
-        add("%u д. ", days);
+    } else if (h > 0 && m > 0) {
+        snprintf(buf, size, "%u год %u хв", h, m);
+    } else if (h > 0) {
+        snprintf(buf, size, "%u год", h);
+    } else {
+        snprintf(buf, size, "%u хв", m);
     }
-    if (hours > 0 || days > 0) {
-        add("%u год. ", hours);
+}
+
+int64_t clock_span_s(int64_t from_ts, int64_t to_ts)
+{
+    if (to_ts <= from_ts) {   // годинник могли підвести назад
+        return 0;
     }
-    if (minutes > 0 || hours > 0 || days > 0) {
-        add("%u хв. ", minutes);
+    return to_ts - from_ts < 60 ? to_ts - from_ts : (to_ts / 60 - from_ts / 60) * 60;
+}
+
+void time_set_from_http_date(const char *date)
+{
+    static const char kMon[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    char mon[4] = "";
+    int d, y, h, mi, s;
+    if (time_is_synced() || sscanf(date, "%*3s, %d %3s %d %d:%d:%d", &d, mon, &y, &h, &mi, &s) != 6) {
+        return;
     }
-    if (minutes < 10 && hours == 0 && days == 0) {
-        add("%u сек.", secs);
+    const char *p = strstr(kMon, mon);
+    if (!p || y < cfg::kMinValidYear) {
+        return;
     }
-    // прибираємо кінцевий пробіл
-    if (n > 0 && n < size && buf[n - 1] == ' ') {
-        buf[n - 1] = '\0';
-    }
+    // Дні від 01.01.1970 (UTC), без timegm — у newlib його немає
+    int m = static_cast<int>(p - kMon) / 3 + 1;
+    y -= m <= 2;
+    int yoe = y % 400;
+    int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int64_t days = static_cast<int64_t>(y / 400) * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    struct timeval tv = {};
+    tv.tv_sec = static_cast<time_t>(days * 86400 + h * 3600 + mi * 60 + s);
+    settimeofday(&tv, nullptr);
+    ESP_LOGW(TAG, "NTP мовчить — час узято з відповіді сервера: %s", date);
 }

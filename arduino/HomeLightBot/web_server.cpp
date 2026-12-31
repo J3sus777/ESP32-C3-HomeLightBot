@@ -73,9 +73,11 @@ static esp_err_t json_ok(httpd_req_t *req) { return send_json(req, "200 OK", "{\
 
 static esp_err_t json_err(httpd_req_t *req, const char *status, const char *msg)
 {
-    char buf[160];
+    char esc[320];
+    char buf[360];   // кирилиця — 2 байти на літеру: у 160 довгі пояснення обрізалися й ламали JSON
     ESP_LOGW(TAG, "%s → %s: %s", req->uri, status, msg);
-    snprintf(buf, sizeof(buf), "{\"ok\":false,\"error\":\"%s\"}", msg);
+    net_json_escape(esc, sizeof(esc), msg);
+    snprintf(buf, sizeof(buf), "{\"ok\":false,\"error\":\"%s\"}", esc);
     return send_json(req, status, buf);
 }
 
@@ -335,8 +337,8 @@ static esp_err_t h_login(httpd_req_t *req)
     memset(pw, 0, sizeof(pw));
     login_fail_alert(req, just_locked);
     if (r == AuthResult::Locked) {
-        char msg[96];
-        snprintf(msg, sizeof(msg), "Забагато невірних паролів. Вхід заблоковано, зачекайте %u хв", (unsigned)((left + 59) / 60));
+        char msg[160];
+        snprintf(msg, sizeof(msg), "Забагато неправильних паролів. Спробуйте за %u хв", (unsigned)((left + 59) / 60));
         return json_err(req, "429 Too Many Requests", msg);
     }
     if (r != AuthResult::Ok) {
@@ -432,7 +434,7 @@ static esp_err_t h_status(httpd_req_t *req)
     } else {
         snprintf(last_out, sizeof(last_out), "—");
     }
-    power_fmt_outage_duration(st, cur_out, sizeof(cur_out));
+    power_fmt_state_duration(st, cur_out, sizeof(cur_out));
     fmt_duration(esp_timer_get_time() / 1000000, uptime, sizeof(uptime));
     net_get_ip(ip, sizeof(ip));
     char mac[18];
@@ -445,12 +447,12 @@ static esp_err_t h_status(httpd_req_t *req)
     if (!time_next_dst_date(dst_next, sizeof(dst_next), &dst_to_summer)) {
         dst_next[0] = '\0';
     }
-    char ping[256];
-    char ping_esc[300];
+    char ping[384];
+    char ping_esc[420];
     ping_status_text(ping, sizeof(ping));
     net_json_escape(ping_esc, sizeof(ping_esc), ping);
 
-    char json[1856];   // запас: найдовші since/cur_out/ssid/ntp/ping разом
+    static char json[2048];   // лише HTTP-задача: на її стеку (6 КБ) стільки тримати ризиковано
     snprintf(json, sizeof(json),
              "{\"power\":%s,\"since\":\"%s\",\"outages\":%u,\"last_out\":\"%s\",\"cur_out\":\"%s\","
              "\"time\":\"%s\",\"wifi\":%s,\"ip\":\"%s\",\"mac\":\"%s\",\"rssi\":%d,\"ssid\":\"%s\",\"ap\":%s,\"ap_left\":%u,"
@@ -652,11 +654,11 @@ static esp_err_t h_tg_check_get(httpd_req_t *req)
     if (!require_auth(req)) {
         return ESP_OK;
     }
-    char text[200];
-    char esc[420];
+    char text[320];
+    char esc[400];
     int st = static_cast<int>(telegram_check_result(text, sizeof(text)));
     net_json_escape(esc, sizeof(esc), text);
-    char json[480];
+    char json[460];
     snprintf(json, sizeof(json), "{\"state\":%d,\"text\":\"%s\"}", st, esc);
     return send_json(req, "200 OK", json);
 }

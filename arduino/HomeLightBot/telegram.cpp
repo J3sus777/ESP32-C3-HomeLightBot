@@ -58,6 +58,10 @@ static std::atomic<int> s_test_result{static_cast<int>(TgTestResult::None)};
 static constexpr int64_t kPauseForever = INT64_MAX;
 static std::atomic<int64_t> s_pause_until{0};
 static std::atomic<bool> s_resume_req{false};
+static uint8_t s_missed_done = 0;      // хто вже отримав повідомлення після паузи: 1 — власник, 2 — група
+static bool s_missed_power = false;    // на паузі світло вмикали або вимикали (лише задача telegram)
+static bool s_missed_ota = false;      // те саме, але паузу ставило оновлення: про кожне відключення ще розкажемо
+static std::atomic<bool> s_pause_ota{false};   // паузу поставило оновлення прошивки, а не власник
 static void pause_until_text(int64_t u, char *buf, size_t size);
 static void set_pause(int64_t until);
 
@@ -73,6 +77,9 @@ static bool low_heap() { return heap_caps_get_free_size(MALLOC_CAP_8BIT) < cfg::
 // ---------------------------------------------------------------------------
 static esp_err_t http_event(esp_http_client_event_t *evt)
 {
+    if (evt->event_id == HTTP_EVENT_ON_HEADER && !strcasecmp(evt->header_key, "Date")) {
+        time_set_from_http_date(evt->header_value);   // спрацює, лише якщо NTP недоступний
+    }
     if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data_len > 0) {
         size_t room = sizeof(s_rx) - 1 - s_rx_len;
         size_t n = static_cast<size_t>(evt->data_len);
@@ -162,10 +169,36 @@ static int http_call(const char *method_and_query, const char *json_body)
     return status;
 }
 
-// Повертає HTTP-статус sendMessage (200 — успіх) або -1 при мережевій помилці.
-// markup — кнопки (звільняється тут); reply_to — id повідомлення для відповіді
-static int send_text(const char *chat_id, const char *text, cJSON *markup = nullptr, int64_t reply_to = 0)
+// Telegram відхиляє весь текст з обрізаним символом UTF-8 (HTTP 400) — прибираємо такі байти
+static void utf8_fix(char *s)
 {
+    char *o = s;
+    for (const char *p = s; *p;) {
+        const uint8_t c = static_cast<uint8_t>(*p);
+        const int n = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
+        int k = 1;
+        while (k < n && (static_cast<uint8_t>(p[k]) & 0xC0) == 0x80) {
+            k++;
+        }
+        if (k < n || n == 0) {   // символ обрізано або зайвий байт
+            p += k;
+            continue;
+        }
+        memmove(o, p, static_cast<size_t>(n));
+        o += n;
+        p += n;
+    }
+    *o = '\0';
+}
+
+// Повертає HTTP-статус sendMessage (200 — успіх) або -1 при мережевій помилці.
+// markup — кнопки (звільняється тут); reply_to — id повідомлення для відповіді; silent — без звуку
+static int send_text(const char *chat_id, const char *text, cJSON *markup = nullptr, int64_t reply_to = 0,
+                     bool silent = false)
+{
+    if (text == s_msg) {
+        utf8_fix(s_msg);
+    }
     cJSON *root = cJSON_CreateObject();
     if (!root) {
         cJSON_Delete(markup);
@@ -175,6 +208,9 @@ static int send_text(const char *chat_id, const char *text, cJSON *markup = null
     cJSON_AddStringToObject(root, "text", text);
     cJSON_AddStringToObject(root, "parse_mode", "HTML");
     cJSON_AddTrueToObject(root, "disable_web_page_preview");
+    if (silent) {
+        cJSON_AddTrueToObject(root, "disable_notification");
+    }
     if (markup) {
         cJSON_AddItemToObject(root, "reply_markup", markup);
     }
@@ -231,19 +267,6 @@ static void append(char *buf, size_t size, const char *fmt, ...)
     va_end(ap);
 }
 
-static void duration_text(int64_t on_ts, int64_t on_mono, int64_t off_ts, int64_t off_mono, char *buf, size_t size)
-{
-    int64_t on = time_resolve(on_ts, on_mono);
-    int64_t off = time_resolve(off_ts, off_mono);
-    if (on > 0 && off > 0) {
-        fmt_duration(on - off, buf, size);
-    } else if (on_mono >= 0 && off_mono >= 0) {
-        fmt_duration((on_mono - off_mono) / 1000000, buf, size);
-    } else {
-        snprintf(buf, size, "час уточнюється");
-    }
-}
-
 // "сьогодні" / "завтра" / "ДД.ММ.РРРР" для моменту ts
 static void day_word(int64_t ts, char *buf, size_t size)
 {
@@ -267,62 +290,213 @@ static void day_word(int64_t ts, char *buf, size_t size)
     }
 }
 
-static void append_line_break()
+// "13:01" — сьогодні; "23:40 учора"; "13:01 27.12"; "" — час невідомий
+static void clock_text(int64_t ts, char *buf, size_t size)
 {
-    size_t n = strlen(s_msg);
-    if (n > 0 && s_msg[n - 1] != '\n') {
-        append(s_msg, sizeof(s_msg), "\n");
+    buf[0] = '\0';
+    if (ts <= 0) {
+        return;
+    }
+    fmt_hhmm(ts, buf, size);
+    const time_t t = static_cast<time_t>(ts);
+    const time_t now = time(nullptr);
+    struct tm a;
+    struct tm b;
+    localtime_r(&t, &a);
+    localtime_r(&now, &b);
+    a.tm_hour = b.tm_hour = 12;
+    a.tm_min = b.tm_min = a.tm_sec = b.tm_sec = 0;
+    a.tm_isdst = b.tm_isdst = -1;
+    const long days = lround(difftime(mktime(&b), mktime(&a)) / 86400.0);
+    const size_t n = strlen(buf);
+    if (days == 1) {
+        snprintf(buf + n, size - n, " учора");
+    } else if (days > 1) {
+        snprintf(buf + n, size - n, " %02u.%02u", static_cast<unsigned>(a.tm_mday % 100),
+                 static_cast<unsigned>((a.tm_mon + 1) % 100));
     }
 }
 
-// "1 год 25 хв" / "40 хв"
-static void fmt_hm(int64_t sec, char *buf, size_t size)
+// Кінець доби у графіку — "24:00", а не "00:00"
+static void sched_hhmm(int64_t ts, char *buf, size_t size)
 {
-    int64_t m = (sec + 30) / 60;
-    if (m >= 60) {
-        if (m % 60) {
-            snprintf(buf, size, "%d год %d хв", static_cast<int>(m / 60), static_cast<int>(m % 60));
-        } else {
-            snprintf(buf, size, "%d год", static_cast<int>(m / 60));
-        }
+    fmt_hhmm(ts, buf, size);
+    if (!strcmp(buf, "00:00")) {
+        snprintf(buf, size, "24:00");
+    }
+}
+
+// «🔴 13:01 — світло вимкнули»; часу не знаємо — «🔴 Світло вимкнули»
+static void append_title(int64_t ts, const char *mark, const char *timed, const char *untimed)
+{
+    char at[32];
+    clock_text(ts, at, sizeof(at));
+    if (at[0]) {
+        append(s_msg, sizeof(s_msg), "%s <b>%s — %s</b>", mark, at, timed);
     } else {
-        snprintf(buf, size, "%d хв", static_cast<int>(m));
+        append(s_msg, sizeof(s_msg), "%s <b>%s</b>", mark, untimed);
     }
 }
 
-// Рядок «світло з'явилося за графіком / із запізненням / раніше»
+// «Світло було 5 год 20 хв (з 07:41).» / «Не було 9 год 24 хв (з 13:01).»; невідомо — рядка немає
+static void append_was(const char *what, int64_t from_ts, int64_t from_mono, int64_t to_ts, int64_t to_mono)
+{
+    const int64_t from = time_resolve(from_ts, from_mono);
+    const int64_t to = time_resolve(to_ts, to_mono);
+    int64_t sec = -1;
+    if (from > 0 && to > 0) {
+        sec = to < from ? -1 : clock_span_s(from, to);
+    } else if (from_mono >= 0 && to_mono >= 0) {
+        sec = (to_mono - from_mono) / 1000000;
+    }
+    if (sec < 0) {
+        return;
+    }
+    if (sec < 60 && !strcmp(what, "Не було")) {
+        append(s_msg, sizeof(s_msg), "\nЗникало менш ніж на хвилину.");
+        return;
+    }
+    char d[48];
+    char at[32];
+    fmt_duration(sec, d, sizeof(d));
+    clock_text(from, at, sizeof(at));
+    append(s_msg, sizeof(s_msg), "\n%s %s", what, d);
+    if (at[0]) {
+        append(s_msg, sizeof(s_msg), " (з %s)", at);
+    }
+    append(s_msg, sizeof(s_msg), ".");
+}
+
+// Після вимкнення: чи за графіком і коли чекати на світло
+static void append_off_forecast(int64_t off_ts)
+{
+    if (schedule_emergency()) {
+        append(s_msg, sizeof(s_msg), "\nЗараз %s відключення, графік не діє.", emerg_name(schedule_emergency()));
+        return;
+    }
+    const SchedVerdict v = schedule_classify(off_ts);
+    char b[16];
+    switch (v.kind) {
+    case SchedKind::Planned:
+    case SchedKind::Possible: {
+        const char *how = v.kind == SchedKind::Planned ? "За графіком" : "За графіком у цей час могли вимкнути";
+        if (v.until_ts > 0) {
+            sched_hhmm(v.until_ts, b, sizeof(b));
+            const bool past = v.until_ts <= static_cast<int64_t>(time(nullptr));   // пишемо із запізненням
+            append(s_msg, sizeof(s_msg), "\n%s, %s увімкнути о %s.", how, past ? "мали" : "мають", b);
+        } else if (v.known_ts > 0) {
+            sched_hhmm(v.known_ts, b, sizeof(b));
+            append(s_msg, sizeof(s_msg), "\n%s, щонайменше до %s.", how, b);
+        } else {
+            append(s_msg, sizeof(s_msg), "\n%s.", how);
+        }
+        break;
+    }
+    case SchedKind::Unplanned: {
+        int64_t start = 0;
+        int64_t end = 0;
+        if (schedule_next_off(off_ts, &start, &end)) {
+            char dw[24];
+            day_word(start, dw, sizeof(dw));
+            fmt_hhmm(start, b, sizeof(b));
+            append(s_msg, sizeof(s_msg), "\nНе за графіком: мало бути до %s%s%s.", b, strcmp(dw, "сьогодні") ? " " : "",
+                   strcmp(dw, "сьогодні") ? dw : "");
+        } else {
+            append(s_msg, sizeof(s_msg), "\nНе за графіком.");
+        }
+        break;
+    }
+    case SchedKind::NoGroup:
+    case SchedKind::Unknown:
+        break;   // нема чого сказати — мовчимо
+    }
+}
+
+// Коли чекати на наступне вимкнення: «Наступне вимкнення — завтра о 07:00 (до 11:00).»
+static void append_next_off(int64_t from_ts)
+{
+    if (schedule_emergency()) {
+        append(s_msg, sizeof(s_msg), "\nЩе діють %s відключення — можуть знову вимкнути.", emerg_name(schedule_emergency()));
+        return;
+    }
+    int64_t until = 0;
+    char a[16];
+    char b[16];
+    if (schedule_in_off_block(from_ts, &until) && until - from_ts > cfg::kSchedToleranceSec) {
+        sched_hhmm(until, a, sizeof(a));
+        append(s_msg, sizeof(s_msg), "\nЗа графіком мали дати о %s, тож можуть знову вимкнути.", a);
+        return;
+    }
+    int64_t start = 0;
+    int64_t end = 0;
+    if (!schedule_next_off(from_ts, &start, &end)) {
+        return;
+    }
+    char dw[24];
+    day_word(start, dw, sizeof(dw));
+    fmt_hhmm(start, a, sizeof(a));
+    const bool today = !strcmp(dw, "сьогодні");
+    append(s_msg, sizeof(s_msg), "\nНаступне вимкнення — %s%sо %s", today ? "" : dw, today ? "" : " ", a);
+    if (end > 0) {
+        sched_hhmm(end, b, sizeof(b));
+        append(s_msg, sizeof(s_msg), " (до %s)", b);
+    }
+    append(s_msg, sizeof(s_msg), ".");
+}
+
+// «Дали на 25 хв пізніше, ніж за графіком.» — лише якщо різниця помітна
 static void append_restore_verdict(int64_t off_ts, int64_t on_ts)
 {
-    RestoreVerdict v = schedule_classify_restore(off_ts, on_ts);
-    char at[16] = "";
-    char hm[32] = "";
-    if (v.sched_end > 0) {
-        fmt_hhmm(v.sched_end, at, sizeof(at));
-    }
-    fmt_hm(v.diff_s, hm, sizeof(hm));
-    switch (v.kind) {
-    case RestoreKind::None:
+    if (schedule_emergency()) {
         return;
-    case RestoreKind::OnTime:
-        append_line_break();
-        append(s_msg, sizeof(s_msg), "🗓 Світло з'явилося <b>ЗА ГРАФІКОМ</b> (черга %s)", v.group);
-        break;
-    case RestoreKind::Late:
-        append_line_break();
-        append(s_msg, sizeof(s_msg),
-               "⚠️ Світло з'явилося <b>НЕ ЗА ГРАФІКОМ</b> — із запізненням %s (за графіком о %s, черга %s)", hm,
-               at, v.group);
-        break;
-    case RestoreKind::Early:
-        append_line_break();
-        append(s_msg, sizeof(s_msg), "🗓 Світло з'явилося <b>раніше графіка</b> на %s (за графіком о %s, черга %s)",
-               hm, at, v.group);
-        break;
-    case RestoreKind::Unknown:
-        append_line_break();
-        append(s_msg, sizeof(s_msg), "❔ Графік черги %s на цей час невідомий", v.group);
-        break;
     }
+    const RestoreVerdict v = schedule_classify_restore(off_ts, on_ts);
+    char d[48];
+    fmt_duration(v.diff_s / 60 * 60, d, sizeof(d));   // 22:25:40 за годинником — це 25 хв, а не 26
+    if (v.kind == RestoreKind::OnTime) {
+        append(s_msg, sizeof(s_msg), "\nУвімкнули за графіком.");
+    } else if (v.kind == RestoreKind::Late) {
+        append(s_msg, sizeof(s_msg), "\nДали на %s пізніше, ніж за графіком.", d);
+    }   // раніше графіка — скаже append_next_off(): «мали дати о 22:00, тож можуть знову вимкнути»
+}
+
+static bool older_than(int64_t ts, int64_t sec)
+{
+    return ts > 0 && time_is_synced() && static_cast<int64_t>(time(nullptr)) - ts > sec;
+}
+
+// Чому сповіщення про світло не пішло протягом хвилини (cfg::kTgLateSec)
+enum class Why : uint8_t { None, Wifi, Inet, Unknown };
+static int64_t s_no_ip_us = -1;         // коли востаннє не було Wi-Fi (esp_timer)
+static Why s_skipped_why = Why::None;   // чому не пішло «світло вимкнули», замість якого пишемо «світло є»
+
+static Why late_why(const TgEvent &ev)
+{
+    if (ev.mono_us < 0) {   // подія до перезапуску: чи був тоді Wi-Fi, уже не знаємо
+        return older_than(ev.ts, cfg::kTgLateSec) ? Why::Unknown : Why::None;
+    }
+    if (esp_timer_get_time() - ev.mono_us < cfg::kTgLateSec * 1000000) {
+        return Why::None;
+    }
+    return s_no_ip_us > ev.mono_us ? Why::Wifi : Why::Inet;
+}
+
+static void append_why(Why why)
+{
+    if (why != Why::None) {
+        append(s_msg, sizeof(s_msg), "\n📵 %s",
+               why == Why::Wifi ? "Мережа WiFi була відсутня" : why == Why::Inet ? "Інтернет був відсутній"
+                                                                                 : "Зв'язку не було");
+    }
+}
+
+// Після цієї зміни світло більше не змінювалося — прогноз за графіком ще доречний
+static bool still_so(const TgEvent &ev)
+{
+    PowerState st;
+    state_get_power(&st);
+    return st.power_on == (ev.type != TgEventType::PowerOff) &&
+           llabs(time_resolve(st.since_ts, st.since_mono_us) - time_resolve(ev.ts, ev.mono_us)) < 5;
 }
 
 static int64_t today_midnight()
@@ -335,286 +509,154 @@ static int64_t today_midnight()
     return static_cast<int64_t>(mktime(&tm));
 }
 
-// "12.12.2026" для сьогодні + day_offset
-static void date_ddmm(int day_offset, char *buf, size_t size)
+// «Без світла: 02:30–12:00, 13:00–22:00 / Разом 18 год 30 хв.»; none — рядок, якщо відключень немає
+static void append_day(const char *label, const char *none, int day_offset)
 {
-    time_t now = time(nullptr);
-    struct tm tm;
-    localtime_r(&now, &tm);
-    tm.tm_mday += day_offset;
-    tm.tm_hour = 12;
-    tm.tm_isdst = -1;
-    mktime(&tm);
-    snprintf(buf, size, "%02u.%02u.%04u", static_cast<unsigned>(tm.tm_mday % 100),
-             static_cast<unsigned>((tm.tm_mon + 1) % 100), static_cast<unsigned>((tm.tm_year + 1900) % 10000));
-}
-
-// "Сьогодні, 12.12: 🔴 04:00–08:30" / "✅ відключень немає" / "❔ ще не опубліковано"
-static void append_day_schedule(const char *label, int day_offset, const char *mark)
-{
-    char date[16];
-    char day[128];
-    date_ddmm(day_offset, date, sizeof(date));
-    if (!schedule_day_text(day_offset, day, sizeof(day))) {
-        append(s_msg, sizeof(s_msg), "\n%s, %s: ❔ ще не опубліковано", label, date);
-    } else if (!strcmp(day, "відключень немає")) {
-        append(s_msg, sizeof(s_msg), "\n%s, %s: ✅ відключень немає%s", label, date, mark);
+    char day[256];
+    int off_min = 0;
+    if (!schedule_day_text(day_offset, day, sizeof(day), &off_min)) {
+        append(s_msg, sizeof(s_msg), day_offset ? "\nНа завтра графіка ще немає." : "\nНа сьогодні графіка немає.");
+    } else if (off_min == 0) {
+        append(s_msg, sizeof(s_msg), "\n%s", none);
     } else {
-        append(s_msg, sizeof(s_msg), "\n%s, %s: 🔴 %s%s", label, date, day, mark);
+        char d[48];
+        fmt_duration(off_min * 60, d, sizeof(d));
+        append(s_msg, sizeof(s_msg), "\n%s: %s\nРазом %s.", label, day, d);
     }
 }
 
-// Рядок «за графіком / не за графіком» для сповіщення про відключення
-static void append_sched_verdict(int64_t off_ts)
-{
-    SchedVerdict v = schedule_classify(off_ts);
-    // Проміжок за графіком: "з 19:00 до 23:00"; кінець невідомий — до межі відомого графіка
-    char until[128] = "";
-    char a[16];
-    char b[16];
-    if (v.from_ts > 0) {
-        fmt_hhmm(v.from_ts, a, sizeof(a));
-    }
-    if (v.until_ts > 0) {
-        fmt_hhmm(v.until_ts, b, sizeof(b));
-        if (!strcmp(b, "00:00")) {
-            strcpy(b, "24:00");   // як у графіку ДТЕК
-        }
-        if (v.from_ts > 0) {
-            snprintf(until, sizeof(until), ", з %s до %s", a, b);
-        } else {
-            snprintf(until, sizeof(until), ", до %s", b);
-        }
-    } else if (v.from_ts > 0 && v.known_ts > 0) {
-        fmt_hhmm(v.known_ts, b, sizeof(b));
-        if (!strcmp(b, "00:00")) {
-            strcpy(b, "24:00");
-        }
-        snprintf(until, sizeof(until), ", з %s до %s, далі графік ще не опубліковано", a, b);
-    } else if (v.from_ts > 0) {
-        snprintf(until, sizeof(until), ", з %s", a);
-    }
-    switch (v.kind) {
-    case SchedKind::NoGroup:
-        break;
-    case SchedKind::Planned:
-        append(s_msg, sizeof(s_msg), "\n🗓 Відключення <b>ЗА ГРАФІКОМ</b> (черга %s%s)", v.group, until);
-        break;
-    case SchedKind::Possible:
-        append(s_msg, sizeof(s_msg), "\n🗓 <b>Можливе відключення</b> за графіком (черга %s%s)", v.group, until);
-        break;
-    case SchedKind::Unplanned:
-        if (schedule_emergency()) {
-            append(s_msg, sizeof(s_msg), "\n🚨 Відключення <b>НЕ ЗА ГРАФІКОМ</b> — ДТЕК оголосив %s відключення",
-                   emerg_name(schedule_emergency()));
-        } else {
-            append(s_msg, sizeof(s_msg), "\n⚠️ Відключення <b>НЕ ЗА ГРАФІКОМ</b> (черга %s)", v.group);
-        }
-        break;
-    case SchedKind::Unknown:
-        append(s_msg, sizeof(s_msg), "\n❔ Графік черги %s на цей час невідомий", v.group);
-        break;
-    }
-}
-
-// Рядок про наступне відключення за графіком (після появи світла)
-static void append_sched_next(int64_t from_ts)
-{
-    int64_t start = 0;
-    int64_t end = 0;
-    if (!schedule_next_off(from_ts, &start, &end)) {
-        return;
-    }
-    char dw[24];   // "сьогодні" — 16 байт UTF-8
-    char a[16];
-    char b[16];
-    day_word(start, dw, sizeof(dw));
-    fmt_hhmm(start, a, sizeof(a));
-    if (end > 0) {
-        fmt_hhmm(end, b, sizeof(b));
-        append_line_break();
-        append(s_msg, sizeof(s_msg), "🗓 Наступне відключення за графіком: %s %s–%s", dw, a, b);
-    } else {
-        append_line_break();
-        append(s_msg, sizeof(s_msg), "🗓 Наступне відключення за графіком: %s з %s", dw, a);
-    }
-}
+static void append_state(const PowerState &st, bool two_lines);
 
 static void build_event_text(const TgEvent &ev)
 {
-    char t1[24];
+    char t1[32];
     char t2[96];
     s_msg[0] = '\0';
     int64_t ts = time_resolve(ev.ts, ev.mono_us);
 
     switch (ev.type) {
     case TgEventType::PowerOff:
-        fmt_hhmm(ts, t1, sizeof(t1));
-        append(s_msg, sizeof(s_msg), "🔴 %s <b>СВІТЛО ВИМКНУЛИ</b>", t1);
-        if (ev.deferred) {
-            fmt_datetime(ts, t1, sizeof(t1));
-            append(s_msg, sizeof(s_msg), "\n\nСвітло вимкнули: %s\n📵 Мережа WiFi була відсутня", t1);
+        append_title(ts, "🔴", "світло вимкнули", "Світло вимкнули");
+        append_was("Світло було", ev.off_ts, ev.off_mono_us, ev.ts, ev.mono_us);
+        append_why(late_why(ev));
+        if (still_so(ev)) {
+            append_off_forecast(ts);
         }
-        append_sched_verdict(ts);
         break;
 
     case TgEventType::PowerOn:
-        fmt_hhmm(ts, t1, sizeof(t1));
+        append_title(ts, "🟢", "світло є!", "Світло є!");
         if (ev.lost_boot_mono_us >= 0) {
-            char d[48];
-            fmt_duration((ev.mono_us - ev.lost_boot_mono_us) / 1000000, d, sizeof(d));
-            snprintf(t2, sizeof(t2), "невідомо (понад %s)", d);
+            fmt_duration((ev.mono_us - ev.lost_boot_mono_us) / 1000000, t2, sizeof(t2));
+            append(s_msg, sizeof(s_msg), "\nНе було щонайменше %s, коли вимкнули — невідомо.", t2);
         } else {
-            duration_text(ev.ts, ev.mono_us, ev.off_ts, ev.off_mono_us, t2, sizeof(t2));
+            append_was("Не було", ev.off_ts, ev.off_mono_us, ev.ts, ev.mono_us);
         }
-        append(s_msg, sizeof(s_msg), "🟢 %s <b>СВІТЛО З'ЯВИЛОСЯ</b>\n\n⏱ Тривалість відключення: %s\n", t1, t2);
-        if (ev.lost_boot_mono_us >= 0) {
-            char b[24];
-            fmt_datetime(ev.lost_boot_ts, b, sizeof(b));
-            append(s_msg, sizeof(s_msg), "🕐 Початок відключення невідомий: плата запустилася вже без світла%s%s\n",
-                   ev.lost_boot_ts > 0 ? " " : "", ev.lost_boot_ts > 0 ? b : "");
-        } else if (ev.deferred) {
-            fmt_datetime(time_resolve(ev.off_ts, ev.off_mono_us), t1, sizeof(t1));
-            append(s_msg, sizeof(s_msg), "Світло вимкнули: %s\n📵 Мережа WiFi була відсутня", t1);
+        append_why(late_why(ev) != Why::None ? late_why(ev) : s_skipped_why);
+        if (still_so(ev)) {
+            append_restore_verdict(time_resolve(ev.off_ts, ev.off_mono_us), ts);
+            append_next_off(static_cast<int64_t>(time(nullptr)));
         }
-        append_restore_verdict(time_resolve(ev.off_ts, ev.off_mono_us), ts);
-        append_sched_next(ts);
         break;
 
     case TgEventType::BatteryDead:
-        fmt_datetime(ts, t1, sizeof(t1));
-        duration_text(ev.ts, ev.mono_us, ev.off_ts, -1, t2, sizeof(t2));
+        append_title(ts, "🟢", "світло є!", "Світло є!");
+        append_was("Не було", ev.off_ts, -1, ev.ts, ev.mono_us);
         if (ev.off_ts <= 0) {
-            snprintf(t2, sizeof(t2), "невідомо");
+            append(s_msg, sizeof(s_msg), "\nСкільки не було — невідомо.");
         }
-        append(s_msg, sizeof(s_msg),
-               "🟢 <b>СВІТЛО З'ЯВИЛОСЯ</b>\n\n"
-               "🕐 Час відновлення: %s\n"
-               "⏱ Тривалість відключення: %s\n"
-               "⚠️ Заряд акумулятора був критичний та пристрій вимкнувся\n"
-               "🔌 Живлення від мережі відновлено",
-               t1, t2);
-        append_restore_verdict(ev.off_ts, ts);
-        append_sched_next(ts);
+        if (ev.was_unpowered) {
+            append(s_msg, sizeof(s_msg), "\n🔋 Акумулятор розрядився");
+        } else {
+            append_why(late_why(ev));
+        }
+        if (still_so(ev)) {
+            append_restore_verdict(ev.off_ts, ts);
+            append_next_off(static_cast<int64_t>(time(nullptr)));
+        }
         break;
 
     case TgEventType::Reminder: {
         // Хвилини рахуємо в момент надсилання — повідомлення могло трохи почекати в черзі
         int64_t left = ev.sched_start - static_cast<int64_t>(time(nullptr));
-        fmt_hm(left > 60 ? left : 60, t2, sizeof(t2));
+        fmt_duration(left > 60 ? left : 60, t2, sizeof(t2));
         fmt_hhmm(ev.sched_start, t1, sizeof(t1));
-        if (ev.sched_possible) {
-            append(s_msg, sizeof(s_msg), "⏰ Згідно графіку <b>можливе відключення</b> світла через %s", t2);
-        } else {
-            append(s_msg, sizeof(s_msg), "⏰ Згідно графіку світло повинно відключитись через <b>%s</b>", t2);
-        }
+        append(s_msg, sizeof(s_msg), "⏰ <b>За %s %s світло</b>\nЗа графіком — з %s", t2,
+               ev.sched_possible ? "можуть вимкнути" : "вимкнуть", t1);
         if (ev.sched_end > 0) {
-            char t3[16];
-            fmt_hhmm(ev.sched_end, t3, sizeof(t3));
-            append(s_msg, sizeof(s_msg), "\n\n🗓 Відключення за графіком: %s–%s (черга %s)", t1, t3, ev.sched_group);
-        } else {
-            append(s_msg, sizeof(s_msg), "\n\n🗓 Відключення за графіком: з %s (черга %s)", t1, ev.sched_group);
+            sched_hhmm(ev.sched_end, t1, sizeof(t1));
+            append(s_msg, sizeof(s_msg), " до %s", t1);
         }
+        append(s_msg, sizeof(s_msg), ".");
         break;
     }
 
     case TgEventType::SchedDaily: {
-        append(s_msg, sizeof(s_msg), "📅 <b>Графік відключень на сьогодні</b> (черга %s)\n", ev.sched_group);
-        append_day_schedule("Сьогодні", 0, "");
-        char tmp[128];
-        if (schedule_day_text(1, tmp, sizeof(tmp))) {   // графік на завтра — лише якщо вже опубліковано
-            append_day_schedule("Завтра", 1, "");
+        append(s_msg, sizeof(s_msg), "📅 <b>Графік на сьогодні</b>, черга %s", ev.sched_group);
+        append_day("Без світла", "Відключень немає.", 0);
+        char tmp[256];
+        if (schedule_day_text(1, tmp, sizeof(tmp))) {   // на завтра — лише якщо вже опублікували
+            append_day("Завтра без світла", "Завтра відключень немає.", 1);
         }
         break;
     }
 
     case TgEventType::SchedUpdate: {
-        bool only_new = ev.sched_flags == kSchedNewTomorrow;
-        if (only_new) {
-            append(s_msg, sizeof(s_msg), "🆕 <b>Опубліковано графік на завтра</b> (черга %s)\n", ev.sched_group);
-        } else {
-            append(s_msg, sizeof(s_msg), "🔄 <b>Графік відключень оновлено</b> (черга %s)\n", ev.sched_group);
+        char old[256];
+        if (ev.sched_flags & kSchedChangeToday) {
+            append(s_msg, sizeof(s_msg), "🔄 <b>Графік на сьогодні змінили</b>, черга %s", ev.sched_group);
+            append_day("Тепер без світла", "Тепер відключень немає.", 0);
+            if (schedule_old_day_text(0, old, sizeof(old))) {
+                append(s_msg, sizeof(s_msg), "\nБуло: %s.", old);
+            }
         }
-        append_day_schedule("Сьогодні", 0, (ev.sched_flags & kSchedChangeToday) ? " (змінено)" : "");
         if (ev.sched_flags & (kSchedChangeTomorrow | kSchedNewTomorrow)) {
-            append_day_schedule("Завтра", 1, (ev.sched_flags & kSchedChangeTomorrow) ? " (змінено)" : "");
+            append(s_msg, sizeof(s_msg), "%s📅 <b>%s</b>, черга %s", s_msg[0] ? "\n\n" : "",
+                   (ev.sched_flags & kSchedNewTomorrow) ? "Графік на завтра" : "Графік на завтра змінили", ev.sched_group);
+            append_day("Без світла", "Відключень немає.", 1);
+            if ((ev.sched_flags & kSchedChangeTomorrow) && schedule_old_day_text(1, old, sizeof(old))) {
+                append(s_msg, sizeof(s_msg), "\nБуло: %s.", old);
+            }
         }
         break;
     }
 
-    case TgEventType::DstChange: {
-        append(s_msg, sizeof(s_msg),
-               ev.dst_summer ? "☀️ <b>Перехід на літній час</b>\n\n"
-                               "✅ Автоматичний перехід виконано: годинник переведено на 1 годину вперед\n"
-                             : "❄️ <b>Перехід на зимовий час</b>\n\n"
-                               "✅ Автоматичний перехід виконано: годинник переведено на 1 годину назад\n");
-        int64_t now = static_cast<int64_t>(time(nullptr));
-        fmt_datetime(now, t1, sizeof(t1));
-        append(s_msg, sizeof(s_msg), "🕐 Поточний час: %s", t1);
-        bool to_summer = false;
-        if (time_next_dst_date(t1, sizeof(t1), &to_summer)) {
-            append(s_msg, sizeof(s_msg), "\n🔄 Наступний перехід на %s час: %s", to_summer ? "літній" : "зимовий", t1);
-        }
+    case TgEventType::DstChange:
+        fmt_hhmm(static_cast<int64_t>(time(nullptr)), t1, sizeof(t1));
+        append(s_msg, sizeof(s_msg), "🕐 <b>Перейшли на %s час</b>\nГодинник переведено на годину %s, зараз %s.",
+               ev.dst_summer ? "літній" : "зимовий", ev.dst_summer ? "вперед" : "назад", t1);
         break;
-    }
 
-    case TgEventType::NtpLost: {
-        char d[48];
-        fmt_duration(ev.ntp_elapsed_s, d, sizeof(d));
+    case TgEventType::NtpLost:
+        fmt_duration(ev.ntp_elapsed_s, t2, sizeof(t2));
         append(s_msg, sizeof(s_msg),
-               "⚠️ <b>Немає синхронізації часу</b>\n\n"
-               "🕐 Плата не може отримати час з NTP-серверів уже %s\n", d);
-        if (ev.ntp_last_ts > 0) {
-            fmt_datetime(ev.ntp_last_ts, t1, sizeof(t1));
-            append(s_msg, sizeof(s_msg), "📅 Остання синхронізація: %s\n", t1);
-        } else {
-            append(s_msg, sizeof(s_msg), "📅 Остання синхронізація: невідомо\n");
-        }
-        char ntp[96];
-        time_ntp_server(ntp, sizeof(ntp));
-        append(s_msg, sizeof(s_msg),
-               "🌐 NTP-сервер: %s\n\n"
-               "Годинник плати може відставати або поспішати, тож час у сповіщеннях і графіку може зсуватися. "
-               "Перевірте, чи роутер не блокує NTP (UDP-порт 123).",
-               ntp);
+               "⚠️ <b>Годинник плати давно не звірявся</b>\nУже %s немає зв'язку з сервером часу, тож час у "
+               "повідомленнях може трохи збиватися. Перевірте, чи роутер не блокує NTP (UDP 123).", t2);
         break;
-    }
 
     case TgEventType::EmergOn:
     case TgEventType::EmergOff: {
-        bool avar = (ev.sched_flags & kSchedEmergAvar) != 0;
-        if (ev.type == TgEventType::EmergOff && (ev.sched_flags & kSchedEmergExpired)) {
-            append(s_msg, sizeof(s_msg),
-                   "ℹ️ <b>ДТЕК понад %d год не підтверджує %s відключення</b>\n\n"
-                   "Повідомлення про скасування не було, але нових оголошень теж немає — бот знову орієнтується на графік.",
-                   static_cast<int>(cfg::kDtekTtlSec / 3600), avar ? "аварійні" : "екстрені");
-            break;
-        }
+        const char *kind = (ev.sched_flags & kSchedEmergAvar) ? "аварійні" : "екстрені";
         if (ev.type == TgEventType::EmergOff) {
-            append(s_msg, sizeof(s_msg),
-                   "✅ <b>ДТЕК: %s відключення скасовано</b>\n\n"
-                   "Оголошення ДТЕК більше немає — знову діють графіки стабілізаційних відключень.",
-                   avar ? "аварійні" : "екстрені");
+            if (ev.sched_flags & kSchedEmergExpired) {
+                append(s_msg, sizeof(s_msg),
+                       "ℹ️ <b>ДТЕК давно не згадує про %s відключення</b>\nПро скасування теж не писали, але далі "
+                       "орієнтуюся на графік.", kind);
+            } else {
+                append(s_msg, sizeof(s_msg), "✅ <b>%s відключення скасували</b>\nЗнову діє графік.",
+                       (ev.sched_flags & kSchedEmergAvar) ? "Аварійні" : "Екстрені");
+            }
             break;
         }
-        static char att[kDtekPostLen];   // не на стеку: лише задача telegram
-        static char att_html[kDtekPostLen + 64];
-        uint32_t post = 0;
-        if (ev.sched_possible) {
-            snprintf(att, sizeof(att), "У Києві та області запроваджено %s відключення (тестове повідомлення)",
-                     avar ? "аварійні" : "екстрені");
-        } else {
-            post = schedule_emerg_text(avar ? kSchedEmergAvar : kSchedEmergExtra, att, sizeof(att));
-        }
-        html_escape(att, att_html, sizeof(att_html));
         append(s_msg, sizeof(s_msg),
-               "%s <b>ДТЕК: %s відключення%s</b>\n\n📢 %s\n\n"
-               "Під час %s відключень графіки не діють: оцінки «за графіком» неточні, попередження за графіком "
-               "тимчасово не надсилаються.",
-               avar ? "🚨" : "⚡", avar ? "АВАРІЙНІ" : "ЕКСТРЕНІ",
-               (ev.sched_flags & kSchedEmergOngoing) ? " тривають" : "", att_html, avar ? "аварійних" : "екстрених");
+               (ev.sched_flags & kSchedEmergOngoing) ? "⚡ <b>У вашому районі досі діють %s відключення</b>"
+                                                     : "⚡ <b>ДТЕК оголосив %s відключення</b>",
+               kind);
+        append(s_msg, sizeof(s_msg), "\nГрафік зараз не діє: світло можуть вимкнути й увімкнути будь-коли.");
+        char tmp[8];
+        const uint32_t post = ev.sched_possible ? 0 : schedule_emerg_text(ev.sched_flags & (kSchedEmergAvar | kSchedEmergExtra), tmp, sizeof(tmp));
         if (post) {
-            append(s_msg, sizeof(s_msg), "\n\n🔗 %s%lu", cfg::kDtekPostUrl, (unsigned long)post);
+            append(s_msg, sizeof(s_msg), "\n%s%lu", cfg::kDtekPostUrl, (unsigned long)post);
         }
         break;
     }
@@ -626,143 +668,154 @@ static void build_event_text(const TgEvent &ev)
         char from[kOtaVerLen];
         char to[kOtaVerLen];
         ota_versions(from, to, sizeof(from));
+        // Відбиток збірки «2.0.2 (a1b2c3d4)» потрібен, лише якщо номер версії той самий
+        if (strncmp(from, to, strcspn(from, " ") + 1) != 0) {
+            from[strcspn(from, " ")] = '\0';
+            to[strcspn(to, " ")] = '\0';
+        }
         if (ev.type == TgEventType::OtaScheduled) {
-            char when[24];
-            fmt_datetime(ev.sched_start, when, sizeof(when));
-            append(s_msg, sizeof(s_msg),
-                   "🗓 <b>Заплановано оновлення прошивки</b>\n\n🕐 Коли: %s\n📦 %s → %s\n\n"
-                   "На час оновлення (1–2 хв) бот стане на паузу.",
-                   when, from, to);
+            fmt_datetime(ev.sched_start, t1, sizeof(t1));
+            append(s_msg, sizeof(s_msg), "🗓 <b>Оновлюся %s</b>\n%s → %s, це займе 1–2 хв.", t1, from, to);
         } else if (ev.type == TgEventType::OtaCancel) {
-            append(s_msg, sizeof(s_msg), "❎ <b>Заплановане оновлення прошивки скасовано</b>");
+            append(s_msg, sizeof(s_msg), "Оновлення скасовано.");
         } else if (ev.type == TgEventType::OtaStart) {
-            append(s_msg, sizeof(s_msg),
-                   "🔄 <b>Оновлення прошивки</b>\n\n📦 %s → %s\n\n"
-                   "Бот на паузі, плата перезапускається — це займе 1–2 хв.",
-                   from, to);
+            append(s_msg, sizeof(s_msg), "🔄 <b>Оновлююся</b>\n%s → %s, повернуся за 1–2 хв.", from, to);
         } else if (ev.sched_flags) {
-            append(s_msg, sizeof(s_msg),
-                   "✅ <b>Оновлення пройшло успішно</b>\n\n📦 %s → %s%s",
-                   from, to, ev.sched_possible ? "\n\nПаузу знято — сповіщення знову надсилаються." : "");
+            append(s_msg, sizeof(s_msg), "✅ <b>Оновився, усе працює</b>\n%s → %s", from, to);
         } else {
-            append(s_msg, sizeof(s_msg),
-                   "⚠️ <b>Оновлення не вдалося</b>\n\nПлата працює на попередній прошивці: %s%s",
-                   to, ev.sched_possible ? "\n\nПаузу знято — сповіщення знову надсилаються." : "");
+            append(s_msg, sizeof(s_msg), "⚠️ <b>Оновитися не вдалося</b>\nПрацюю на старій версії %s.", to);
         }
         break;
     }
 
-    case TgEventType::LoginFail: {
-        char when[24];
-        fmt_datetime(ts, when, sizeof(when));
+    case TgEventType::LoginFail:
         append(s_msg, sizeof(s_msg),
-               "🚨 <b>Невдалі спроби входу у веб-інтерфейс</b>\n\n"
-               "🔑 %d невірні спроби входу поспіль. Вхід заблоковано на %u хв.\n"
-               "🌐 IP: %s\n🕐 Час: %s\n\n"
-               "Якщо це були не ви — змініть пароль Wi-Fi роутера і пароль веб-інтерфейсу.",
-               cfg::kMaxLoginFails, (unsigned)(cfg::kLoginLockSec / 60), ev.ip[0] ? ev.ip : "невідомо", when);
+               "🚨 <b>Хтось підбирає пароль до налаштувань плати</b>\n%d неправильні паролі поспіль з адреси %s. "
+               "Вхід закрито на %u хв.\nЯкщо це не ви — змініть пароль Wi-Fi.",
+               cfg::kMaxLoginFails, ev.ip[0] ? ev.ip : "невідомо", (unsigned)(cfg::kLoginLockSec / 60));
         break;
-    }
 
     case TgEventType::CfLost: {
-        char d[48];
-        fmt_duration(ev.ntp_elapsed_s, d, sizeof(d));
-        append(s_msg, sizeof(s_msg),
-               "⚠️ <b>Немає зв'язку з Cloudflare</b>\n\n"
-               "☁️ Уже %s плата не може передати пінг боту Cloudflare, хоча Telegram працює\n", d);
-        if (ev.ntp_last_ts > 0) {
-            fmt_datetime(ev.ntp_last_ts, t1, sizeof(t1));
-            append(s_msg, sizeof(s_msg), "📅 Останній успішний пінг: %s\n", t1);
-        } else {
-            append(s_msg, sizeof(s_msg), "📅 Останній успішний пінг: у цьому запуску не було\n");
-        }
+        fmt_duration(ev.ntp_elapsed_s, t2, sizeof(t2));
         PingInfo pi;
         ping_get_info(&pi);
-        if (pi.error[0]) {
-            append(s_msg, sizeof(s_msg), "❗ Причина: %s\n", pi.error);
-        }
         append(s_msg, sizeof(s_msg),
-               "\nПлата на зв'язку, але бот Cloudflare цього не бачить: без пінгу бот Cloudflare надішле "
-               "сповіщення «Зв'язок з HomeLightBot втрачено» — воно буде хибним. Перевірте адресу і ключ "
-               "(вкладка «Налаштування синхронізації» → «Налаштування Cloudflare») і доступ мережі плати до Cloudflare.");
+               "⚠️ <b>Cloudflare не бачить плату вже %s</b>\nСама плата працює, тож сповіщення «Плата не на "
+               "зв'язку» від Cloudflare — хибне.", t2);
+        if (pi.error[0]) {
+            append(s_msg, sizeof(s_msg), "\nПричина: %s.", pi.error);
+        }
         break;
     }
 
-    case TgEventType::CfRestored: {
-        char d[48];
-        fmt_duration(ev.ntp_elapsed_s, d, sizeof(d));
-        append(s_msg, sizeof(s_msg),
-               "✅ <b>Зв'язок з Cloudflare відновлено</b>\n\n"
-               "☁️ Пінг боту Cloudflare знову проходить\n⏱ Не було зв'язку: %s", d);
+    case TgEventType::CfRestored:
+        fmt_duration(ev.ntp_elapsed_s, t2, sizeof(t2));
+        append(s_msg, sizeof(s_msg), "✅ <b>Cloudflare знову бачить плату</b>\nНе бачив %s.", t2);
         break;
-    }
 
     case TgEventType::SchedLost: {
-        char d[48];
-        fmt_duration(ev.ntp_elapsed_s, d, sizeof(d));
-        append(s_msg, sizeof(s_msg),
-               "⚠️ <b>Графік ДТЕК не оновлюється</b>\n\n"
-               "🗓 Уже %s не вдається завантажити графік відключень для черги %s\n", d, ev.sched_group);
-        if (ev.ntp_last_ts > 0) {
-            fmt_datetime(ev.ntp_last_ts, t1, sizeof(t1));
-            append(s_msg, sizeof(s_msg), "📅 Останнє успішне оновлення: %s\n", t1);
-        } else {
-            append(s_msg, sizeof(s_msg), "📅 Останнє успішне оновлення: невідомо\n");
-        }
+        fmt_duration(ev.ntp_elapsed_s, t2, sizeof(t2));
         SchedInfo si;
         schedule_get_info(&si);
+        append(s_msg, sizeof(s_msg),
+               "⚠️ <b>Графік не оновлюється вже %s</b>\nВін міг застаріти, тож не дуже на нього покладайтеся.", t2);
         if (si.error[0]) {
-            append(s_msg, sizeof(s_msg), "❗ Причина: %s\n", si.error);
+            append(s_msg, sizeof(s_msg), "\nПричина: %s.", si.error);
         }
-        append(s_msg, sizeof(s_msg),
-               "\nОцінки «за графіком / не за графіком» і попередження про відключення можуть бути неточними "
-               "або не надходити. Перевірте чергу у веб-інтерфейсі (вкладка «Налаштування синхронізації») і доступ плати до інтернету.");
         break;
     }
 
-    case TgEventType::LowMemory: {
-        unsigned pct = ev.mem_total ? (unsigned)((uint64_t)ev.mem_used * 100 / ev.mem_total) : 0;
+    case TgEventType::LowMemory:
         append(s_msg, sizeof(s_msg),
-               "⚠️ <b>Проблеми з пам'яттю</b>\n\n"
-               "🧠 Зайнято %u КБ з %u КБ доступної пам'яті (%u%%)\n"
-               "📦 Найбільший суцільний вільний блок пам'яті: %u КБ\n"
-               "📉 Вільна пам'ять при макс. навантаженні: %u КБ\n\n"
-               "Якщо повідомлення повторюється — перезавантажте плату у веб-інтерфейсі.",
-               (unsigned)(ev.mem_used / 1024), (unsigned)(ev.mem_total / 1024), pct, (unsigned)(ev.mem_block / 1024),
-               (unsigned)(ev.mem_min / 1024));
+               "⚠️ <b>Платі бракує пам'яті</b>\nВільно %u з %u КБ. Якщо повториться — перезавантажте: /reboot",
+               (unsigned)((ev.mem_total - ev.mem_used) / 1024), (unsigned)(ev.mem_total / 1024));
         break;
-    }
 
-    case TgEventType::Startup:
-        fmt_datetime(ts, t1, sizeof(t1));
-        append(s_msg, sizeof(s_msg), "⚡ <b>HomeLightBot активовано</b>\n\n🕐 Час запуску: %s\n💡 Електромережа: ", t1);
-        if (ev.startup_power_on) {
-            append(s_msg, sizeof(s_msg), "<b>ПРИСУТНЯ</b> ✅");
+    case TgEventType::Startup: {
+        const esp_reset_reason_t why = esp_reset_reason();
+        const bool crash = why == ESP_RST_PANIC || why == ESP_RST_INT_WDT || why == ESP_RST_TASK_WDT || why == ESP_RST_WDT;
+        append(s_msg, sizeof(s_msg), "%s\n", crash ? "⚠️ Плата зависла й перезапустилася" : "👋 Я на зв'язку");
+        PowerState st;
+        state_get_power(&st);
+        if (power_state_age_s(st) < 60) {   // щойно ввімкнули плату — відколи є світло, ми не бачили
+            append(s_msg, sizeof(s_msg), st.power_on ? "🟢 Світло є." : "🔴 Світла немає, працюю від акумулятора.");
         } else {
-            append(s_msg, sizeof(s_msg), "<b>ВІДСУТНЯ</b> ⚠️\n⚠️ Пристрій запущено на резервному живленні");
+            append_state(st, false);
         }
         break;
     }
+    }
 }
 
-static bool event_needs_time(const TgEvent &ev)
+// Службові сповіщення — лише власнику; у групу — тільки про світло і графік
+static bool is_power_event(TgEventType t)
 {
-    return ev.ts <= 0 || ((ev.type == TgEventType::PowerOn) && ev.off_ts <= 0 && ev.off_mono_us < 0 &&
-                          ev.lost_boot_mono_us < 0);
+    return t == TgEventType::PowerOff || t == TgEventType::PowerOn || t == TgEventType::BatteryDead;
 }
 
-// Надсилає подію в чат і групу; true — коли всі адресати отримали
+static bool is_public_event(TgEventType t)
+{
+    return is_power_event(t) || t == TgEventType::Reminder || t == TgEventType::SchedDaily ||
+           t == TgEventType::SchedUpdate || t == TgEventType::EmergOn || t == TgEventType::EmergOff;
+}
+
+// Уночі все, крім самого світла, надсилаємо без звуку
+static bool quiet_now()
+{
+    const time_t now = time(nullptr);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    return tm.tm_hour >= cfg::kQuietFromHour || tm.tm_hour < cfg::kQuietToHour;
+}
+
 static bool pause_active()
 {
     int64_t u = s_pause_until.load();
     return u != 0 && (u == kPauseForever || static_cast<int64_t>(time(nullptr)) < u);
 }
 
+// Групу перетворено на супергрупу: Telegram дає новий id — запам'ятовуємо
+static bool adopt_migrated_group()
+{
+    const char *p = strstr(s_rx, "\"migrate_to_chat_id\":");
+    const long long id = p ? strtoll(p + 21, nullptr, 10) : 0;
+    if (id == 0) {
+        return false;
+    }
+    snprintf(s_tg.group_id, sizeof(s_tg.group_id), "%lld", id);
+    state_set_telegram(s_tg);
+    storage_save_telegram(s_tg);
+    ESP_LOGW(TAG, "Група стала супергрупою, новий Group ID %s", s_tg.group_id);
+    return true;
+}
+
+// Сповіщення про вимкнення ще не пішло, а світло щойно дали: чекаємо, поки це підтвердиться (cfg::kConfirmMs)
+static bool off_outdated(const TgEvent &ev)
+{
+    if (ev.type != TgEventType::PowerOff || ev.sent_mask || uxQueueMessagesWaiting(s_queue) > 0) {
+        return false;
+    }
+    PowerState st;
+    state_get_power(&st);
+    return st.power_on;
+}
+
+// Надсилає подію в чат і групу; true — коли всі адресати отримали
 static bool send_event(TgEvent &ev)
 {
     bool ota_ev = ev.type == TgEventType::OtaScheduled || ev.type == TgEventType::OtaCancel ||
                   ev.type == TgEventType::OtaStart || ev.type == TgEventType::OtaDone;
     if (pause_active() && !ota_ev) {
+        if (is_power_event(ev.type)) {
+            s_skipped_why = Why::None;
+            s_missed_power = true;   // скажемо, як є, щойно пауза закінчиться
+            s_missed_done = 0;
+            if (s_pause_ota) {
+                s_missed_ota = true;
+            } else if (ev.type != TgEventType::PowerOff) {   // власник просив тиші — минуле не повторюємо
+                power_monitor_on_told(time_resolve(ev.ts, ev.mono_us));
+            }
+        }
         ESP_LOGI(TAG, "Пауза — подію %d не надсилаємо", static_cast<int>(ev.type));
         return true;
     }
@@ -775,12 +828,20 @@ static bool send_event(TgEvent &ev)
         ESP_LOGW(TAG, "Повідомлення про графік за минулу добу — пропущено");
         return true;
     }
+    // Інтернету не було, а світло вже дали: вистачить одного повідомлення «світло є, не було …»
+    TgEvent next;
+    if (ev.type == TgEventType::PowerOff && !ev.sent_mask && xQueuePeek(s_queue, &next, 0) == pdTRUE &&
+        next.type == TgEventType::PowerOn) {
+        ESP_LOGI(TAG, "Світло вже з'явилося — окремо про вимкнення не пишемо");
+        s_skipped_why = late_why(ev);   // причину скаже повідомлення про появу світла
+        return true;
+    }
     build_event_text(ev);
-    // Стартове — лише власнику, решта — і в групу
-    bool to_group = s_tg.group_id[0] != '\0' && ev.type != TgEventType::Startup && !ev.owner_only;
+    const bool silent = !is_power_event(ev.type) && quiet_now();
+    bool to_group = s_tg.group_id[0] != '\0' && is_public_event(ev.type) && !ev.owner_only;
 
     if (!(ev.sent_mask & 1)) {
-        int st = send_text(s_tg.chat_id, s_msg);
+        int st = send_text(s_tg.chat_id, s_msg, nullptr, 0, silent);
         if (st == 200 || permanent_failure(st)) {
             ev.sent_mask |= 1;
             if (st != 200) {
@@ -790,7 +851,10 @@ static bool send_event(TgEvent &ev)
         }
     }
     if (to_group && !(ev.sent_mask & 2)) {
-        int st = send_text(s_tg.group_id, s_msg);
+        int st = send_text(s_tg.group_id, s_msg, nullptr, 0, silent);
+        if (st == 400 && adopt_migrated_group()) {
+            st = send_text(s_tg.group_id, s_msg, nullptr, 0, silent);
+        }
         if (st == 200 || permanent_failure(st)) {
             ev.sent_mask |= 2;
             if (st != 200) {
@@ -801,7 +865,13 @@ static bool send_event(TgEvent &ev)
     }
     bool done = (ev.sent_mask & 1) && (!to_group || (ev.sent_mask & 2));
     if (done) {
-        ESP_LOGI(TAG, "Подію %d надіслано%s", static_cast<int>(ev.type), ev.deferred ? " (відкладено)" : "");
+        ESP_LOGI(TAG, "Подію %d надіслано", static_cast<int>(ev.type));
+        if (ev.type == TgEventType::PowerOff) {
+            power_monitor_off_told(ev.mono_us);
+        } else if (is_power_event(ev.type)) {
+            power_monitor_on_told(time_resolve(ev.ts, ev.mono_us));
+            s_skipped_why = Why::None;
+        }
         if (ev.type == TgEventType::OtaDone && ev.sched_possible) {
             set_pause(0);   // паузу ставило оновлення — знімаємо
         }
@@ -826,7 +896,7 @@ struct Incoming {
     bool in_group;
     bool sender_owner;
     char chat_id[cfg::kChatIdMaxLen + 1];
-    char name[40];
+    char name[80];
     int64_t msg_id;
     char arg[16];      // PIN або вибрана черга
     char cb_id[48];    // id callback_query (натискання кнопки)
@@ -884,10 +954,33 @@ static void html_escape(const char *in, char *out, size_t size)
     out[n] = '\0';
 }
 
+// «Світло?», «Є світло?», «СВІТЛО Є??»; у групі — лише зі знаком питання
+static bool is_light_question(const char *text, bool in_group)
+{
+    static const char *const kWords[] = {"світло", "є світло", "світло є", "чи є світло", "а світло є", nullptr};
+    char low[64];
+    if (strlen(text) >= sizeof(low)) {
+        return false;
+    }
+    dtek_lower(text, low);
+    size_t n = strlen(low);
+    bool asked = false;
+    while (n > 0 && strchr("?! .", low[n - 1])) {
+        asked = asked || low[n - 1] == '?';
+        low[--n] = '\0';
+    }
+    for (const char *const *w = kWords; *w; w++) {
+        if (!strcmp(low, *w)) {
+            return asked || !in_group;
+        }
+    }
+    return false;
+}
+
 // in_group — повідомлення з групи; sender_owner — його надіслав власник
 static Cmd parse_cmd(const char *text, bool in_group, bool sender_owner)
 {
-    if (strcmp(text, "Світло?") == 0 || strcmp(text, "світло?") == 0) {
+    if (is_light_question(text, in_group)) {
         return Cmd::Question;
     }
     if (text[0] != '/') {
@@ -982,6 +1075,12 @@ static int parse_updates(Incoming *out, int max_out)
         char chat_str[cfg::kChatIdMaxLen + 1];
         snprintf(chat_str, sizeof(chat_str), "%lld", chat_id);
         const char *t = text->valuestring;
+        // Команда чекала, поки не було інтернету, — відповідь уже нікому не потрібна
+        const cJSON *date = cJSON_GetObjectItemCaseSensitive(msg, "date");
+        if (!cb && cJSON_IsNumber(date) &&
+            static_cast<int64_t>(time(nullptr)) - static_cast<int64_t>(date->valuedouble) > cfg::kTgCmdMaxAgeSec) {
+            continue;
+        }
         Cmd cmd;
         if (cb) {
             cmd = Cmd::QueuePick;   // дані кнопки: "q:6.2" або "q:x" (скасувати)
@@ -1012,122 +1111,114 @@ static int parse_updates(Incoming *out, int max_out)
         }
         const cJSON *fname = cJSON_GetObjectItemCaseSensitive(from, "first_name");
         html_escape(cJSON_IsString(fname) ? fname->valuestring : "", in.name, sizeof(in.name));
+        in.name[strcspn(in.name, " ")] = '\0';   // для привітання досить імені
         ESP_LOGI(TAG, "Команда %d з чату %s", static_cast<int>(cmd), in.chat_id);
     }
     cJSON_Delete(root);
     return count;
 }
 
+// «Світло є, вже 3 год 15 хв (з 12:05)» / «Світла немає, вже 2 год (з 13:01)»
+static void append_state(const PowerState &st, bool two_lines)
+{
+    char d[64];
+    char at[32];
+    const bool known = power_fmt_state_duration(st, d, sizeof(d));
+    clock_text(st.power_on ? time_resolve(st.since_ts, st.since_mono_us) : time_resolve(st.stats.off_ts, st.off_mono_us),
+               at, sizeof(at));
+    append(s_msg, sizeof(s_msg), "%s <b>%s</b>", st.power_on ? "🟢" : "🔴", st.power_on ? "Світло є" : "Світла немає");
+    if (known && at[0] && power_state_age_s(st) < 60) {
+        append(s_msg, sizeof(s_msg), "%s%s о %s.", two_lines ? "\nЩойно " : ", щойно ", st.power_on ? "дали," : "вимкнули,", at);
+        return;
+    }
+    append(s_msg, sizeof(s_msg), "%s%s", two_lines ? "\nВже " : ", вже ", d);
+    if (known && at[0]) {
+        append(s_msg, sizeof(s_msg), " (з %s)", at);
+    }
+    append(s_msg, sizeof(s_msg), ".");
+}
+
 static void build_question_reply()
 {
     PowerState st;
     state_get_power(&st);
-    char t1[24];
     s_msg[0] = '\0';
+    append_state(st, true);
+    const int64_t now = time_is_synced() ? static_cast<int64_t>(time(nullptr)) : 0;
     if (st.power_on) {
-        fmt_datetime(time_resolve(st.since_ts, st.since_mono_us), t1, sizeof(t1));
-        append(s_msg, sizeof(s_msg), "🟢 <b>СВІТЛО Є!</b>\n\n🕐 Час відновлення: %s\n", t1);
+        append_next_off(now);
     } else {
-        char since[128];
-        char dur[96];
-        power_fmt_outage_duration(st, dur, sizeof(dur));
-        power_fmt_since(st, since, sizeof(since));
-        append(s_msg, sizeof(s_msg), "🔴 <b>СВІТЛА НЕМАЄ :(</b>\n\n⏱ Тривалість відключення: %s\n🕐 Час відключення: %s",
-               dur, since);
+        append_off_forecast(time_resolve(st.stats.off_ts, st.off_mono_us));
     }
 }
 
-// /status — стан системи
+// /status — чи все гаразд із платою
 static void build_status_reply()
 {
-    char t1[24];
-    char t2[48];
+    char t[48];
     s_msg[0] = '\0';
-    append(s_msg, sizeof(s_msg), "📟 <b>Стан системи</b>\n");
+    fmt_duration(esp_timer_get_time() / 1000000, t, sizeof(t));
+    append(s_msg, sizeof(s_msg), "📟 <b>Плата працює %s</b>\n", t);
     if (pause_active()) {
         char u[48];
         pause_until_text(s_pause_until.load(), u, sizeof(u));
-        append(s_msg, sizeof(s_msg), "⏸ <b>Бот на паузі</b> %s — сповіщення не надсилаються\n", u);
+        append(s_msg, sizeof(s_msg), "Сповіщення на паузі %s\n", u);
     }
-    {
-        size_t total = heap_caps_get_total_size(MALLOC_CAP_8BIT);
-        size_t used = total - heap_caps_get_free_size(MALLOC_CAP_8BIT);
-        append(s_msg, sizeof(s_msg),
-               "🧠 Пам'ять: зайнято %u КБ з %u КБ (%u%%), найбільший суцільний вільний блок пам'яті %u КБ, вільна пам'ять при макс. навантаженні %u КБ\n",
-               (unsigned)(used / 1024), (unsigned)(total / 1024), (unsigned)(total ? used * 100 / total : 0),
-               (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) / 1024),
-               (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT) / 1024));
+    const int rssi = net_get_rssi();
+    append(s_msg, sizeof(s_msg), "Wi-Fi: %s сигнал (%d dBm)\n",
+           rssi >= -60 ? "сильний" : rssi >= -72 ? "нормальний" : "слабкий", rssi);
+    PingInfo pi;
+    ping_get_info(&pi);
+    if (!pi.enabled) {
+        append(s_msg, sizeof(s_msg), "Cloudflare: не налаштовано\n");
+    } else if (pi.last_try_mono_us >= 0 && !pi.last_ok) {
+        append(s_msg, sizeof(s_msg), "Cloudflare: помилка — %s\n", pi.error);
+    } else if (pi.last_ok_mono_us >= 0) {
+        fmt_duration((esp_timer_get_time() - pi.last_ok_mono_us) / 1000000, t, sizeof(t));
+        append(s_msg, sizeof(s_msg), "Cloudflare: на зв'язку, %s тому\n", t);
+    } else {
+        append(s_msg, sizeof(s_msg), "Cloudflare: ще не відповідав\n");
     }
-    fmt_datetime(time_is_synced() ? static_cast<int64_t>(time(nullptr)) : 0, t1, sizeof(t1));
-    append(s_msg, sizeof(s_msg), "🕐 Поточний час: %s\n", t1);
-    append(s_msg, sizeof(s_msg), "%s Літній час: %s\n", time_dst_active() == 1 ? "☀️" : "❄️", time_dst_text());
-    {
-        bool to_summer = false;
-        char d[16];
-        if (time_next_dst_date(d, sizeof(d), &to_summer)) {
-            append(s_msg, sizeof(s_msg), "🔄 Наступний перехід на %s час: %s\n", to_summer ? "літній" : "зимовий", d);
-        }
-    }
-    append(s_msg, sizeof(s_msg), "📶 Wi-Fi: RSSI %d dBm\n", net_get_rssi());
-    {
-        PingInfo pi;
-        ping_get_info(&pi);
-        // "налаштовано, остання відповідь о 00:46 (1 хв. 48 сек. тому)" / "не налаштовано"
-        append(s_msg, sizeof(s_msg), "🛡 Синхронізація з Cloudflare: %s", pi.enabled ? "налаштовано" : "не налаштовано");
-        if (pi.enabled) {
-            if (pi.last_ok_mono_us >= 0) {
-                char d[32];
-                fmt_duration((esp_timer_get_time() - pi.last_ok_mono_us) / 1000000, d, sizeof(d));
-                int64_t ts = time_resolve(pi.last_ok_ts, pi.last_ok_mono_us);
-                if (ts > 0) {
-                    fmt_hhmm(ts, t1, sizeof(t1));
-                    append(s_msg, sizeof(s_msg), ", остання відповідь о %s (%s тому)", t1, d);
-                } else {
-                    append(s_msg, sizeof(s_msg), ", остання відповідь %s тому", d);
-                }
-            } else {
-                append(s_msg, sizeof(s_msg), ", відповіді ще не було");
-            }
-            if (pi.last_try_mono_us >= 0 && !pi.last_ok && pi.error[0]) {
-                append(s_msg, sizeof(s_msg), "; помилка: %s", pi.error);
-            }
-        }
-        append(s_msg, sizeof(s_msg), "\n");
-    }
-    fmt_duration(esp_timer_get_time() / 1000000, t2, sizeof(t2));
-    append(s_msg, sizeof(s_msg), "⏱ Пристрій працює: %s", t2);
+    const size_t total = heap_caps_get_total_size(MALLOC_CAP_8BIT);
+    const size_t free_b = heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    append(s_msg, sizeof(s_msg), "Пам'ять: вільно %u з %u КБ (блок %u, мінімум %u)\n", (unsigned)(free_b / 1024),
+           (unsigned)(total / 1024), (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) / 1024),
+           (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT) / 1024));
+    fmt_hhmm(time_is_synced() ? static_cast<int64_t>(time(nullptr)) : 0, t, sizeof(t));
+    append(s_msg, sizeof(s_msg), "Годинник: %s, час %s", t, time_dst_active() == 1 ? "літній" : "зимовий");
 }
 
-// /powerinfo — електромережа, статистика, графік
+// /powerinfo — світло, статистика, графік
 static void build_powerinfo_reply()
 {
     PowerState st;
     state_get_power(&st);
-    char t2[48];
+    char d[48];
     s_msg[0] = '\0';
-    append(s_msg, sizeof(s_msg), st.power_on ? "💡 Електромережа: <b>ПРИСУТНЯ</b> ✅\n"
-                                             : "💡 Електромережа: <b>ВІДСУТНЯ</b> ⚠️\n");
-    char since[128];
-    power_fmt_since(st, since, sizeof(since));
-    append(s_msg, sizeof(s_msg), "🕐 Стан електромережі незмінний з: %s\n", since);
-    append(s_msg, sizeof(s_msg), "📊 К-сть вимкнень електроенергії: %u%s\n", (unsigned)st.stats.outage_cnt,
-           pause_active() ? " (⏸ пауза — лічильник заморожено)" : "");
-    fmt_duration(st.stats.last_out_s, t2, sizeof(t2));
-    append(s_msg, sizeof(s_msg), "⏱ Останнє відключення: %s", st.stats.last_out_s ? t2 : "—");
+    append_state(st, false);
+    if (st.stats.outage_cnt == 0) {
+        append(s_msg, sizeof(s_msg), "\n\nВідключень ще не було");
+    } else {
+        append(s_msg, sizeof(s_msg), "\n\nВідключень усього: %u", (unsigned)st.stats.outage_cnt);
+    }
+    if (st.stats.last_out_s) {
+        fmt_duration(st.stats.last_out_s, d, sizeof(d));
+        append(s_msg, sizeof(s_msg), "\nОстаннє тривало %s", d);
+    }
+    if (pause_active()) {
+        append(s_msg, sizeof(s_msg), "\nНа паузі відключення не рахую");
+    }
     SchedInfo si;
     schedule_get_info(&si);
     if (schedule_emergency()) {
-        append(s_msg, sizeof(s_msg), "\n🚨 ДТЕК оголосив <b>%s відключення</b> — графік зараз може не діяти",
-               emerg_name(schedule_emergency()));
-    }
-    if (!si.region[0]) {
-        append(s_msg, sizeof(s_msg), "\n🗓 Синхронізацію з графіками ДТЕК вимкнено");
+        append(s_msg, sizeof(s_msg), "\n\n⚡ Діють %s відключення, графік може не збігатися", emerg_name(schedule_emergency()));
     }
     if (si.group[0]) {
-        char day[96];
-        append(s_msg, sizeof(s_msg), "\n🗓 Графік (%s), черга %s:\n", schedule_region_name(si.region), si.group);
-        append(s_msg, sizeof(s_msg), "   сьогодні: %s\n", schedule_day_text(0, day, sizeof(day)) ? day : "немає даних");
-        append(s_msg, sizeof(s_msg), "   завтра: %s", schedule_day_text(1, day, sizeof(day)) ? day : "немає даних");
+        append(s_msg, sizeof(s_msg), "\n\n<b>Графік</b>, черга %s", si.group);
+        append_day("Сьогодні без світла", "Сьогодні відключень немає.", 0);
+        append_day("Завтра без світла", "Завтра відключень немає.", 1);
+    } else {
+        append(s_msg, sizeof(s_msg), "\n\nЧергу не вибрано, тож графіка не знаю: /queue");
     }
 }
 
@@ -1241,12 +1332,17 @@ static const char *pend_fail_text(PendKind k)
 }
 
 // Власнику і в групу (повідомлення про паузу)
-static void broadcast(const char *text)
+// Власнику (1) і в групу (2), крім тих, хто вже є в done; повертає, хто отримав (3 — усі)
+static uint8_t broadcast(const char *text, uint8_t done = 0)
 {
-    send_text(s_tg.chat_id, text);
-    if (s_tg.group_id[0]) {
-        send_text(s_tg.group_id, text);
+    const auto ok = [](int st) { return st == 200 || permanent_failure(st); };
+    if (!(done & 1) && ok(send_text(s_tg.chat_id, text))) {
+        done |= 1;
     }
+    if (!(done & 2) && (!s_tg.group_id[0] || ok(send_text(s_tg.group_id, text)))) {
+        done |= 2;
+    }
+    return done;
 }
 
 static void pause_until_text(int64_t u, char *buf, size_t size)
@@ -1255,15 +1351,30 @@ static void pause_until_text(int64_t u, char *buf, size_t size)
         snprintf(buf, size, "до /resume");
         return;
     }
-    char t[24];
-    fmt_datetime(u, t, sizeof(t));
-    snprintf(buf, size, "до %s", t);
+    const time_t t = static_cast<time_t>(u);
+    const time_t now = time(nullptr);
+    struct tm a;
+    struct tm b;
+    localtime_r(&t, &a);
+    localtime_r(&now, &b);
+    strftime(buf, size, a.tm_yday == b.tm_yday && a.tm_year == b.tm_year ? "до %H:%M" : "до %H:%M %d.%m", &a);
 }
 
 static void set_pause(int64_t until)
 {
     s_pause_until = until;
+    s_pause_ota = false;
     storage_save_pause(until);
+}
+
+// Поточний стан розіслано: якщо світла немає, після перезапуску про це не повторюємо
+static void mark_state_told()
+{
+    PowerState st;
+    state_get_power(&st);
+    if (!st.power_on) {
+        power_monitor_off_told(st.off_mono_us);
+    }
 }
 
 // Зняти паузу: by_owner — командою, інакше — минув час
@@ -1271,8 +1382,42 @@ static void end_pause(bool by_owner)
 {
     set_pause(0);
     ESP_LOGW(TAG, "Паузу знято (%s)", by_owner ? "власник" : "минув час");
-    broadcast(by_owner ? "▶️ <b>Паузу знято</b> — сповіщення знову надсилаються."
-                       : "▶️ <b>Пауза закінчилась</b> — сповіщення знову надсилаються.");
+    build_question_reply();   // заразом кажемо, як є зі світлом: за час паузи могло змінитися
+    char state[384];
+    copy_str(state, sizeof(state), s_msg);
+    snprintf(s_msg, sizeof(s_msg), "▶️ Пауза закінчилася, знову пишу про світло.\n\n%s", state);
+    s_missed_done = broadcast(s_msg);
+    s_missed_power = s_missed_done != 3 || s_missed_ota;   // хто не отримав — тому стан надішле report_missed_power()
+    if (!s_missed_power) {
+        mark_state_told();
+    }
+}
+
+// Поки бот мовчав (пауза, оновлення прошивки), світло вимкнули або ввімкнули — повідомляємо, як є зараз
+static void report_missed_power()
+{
+    static int64_t next_ms = 0;
+    if (!s_missed_power || pause_active() || mono_ms() < next_ms) {
+        return;
+    }
+    if (s_missed_ota) {
+        s_missed_ota = false;
+        PowerState st;
+        state_get_power(&st);
+        if (power_monitor_resend_unsent() && st.power_on) {   // останнє з них скаже й про поточний стан
+            s_missed_power = false;
+            return;
+        }
+    }
+    build_question_reply();
+    s_missed_done = broadcast(s_msg, s_missed_done);
+    if (s_missed_done != 3) {
+        next_ms = mono_ms() + cfg::kTgRetryMs;
+        return;
+    }
+    s_missed_power = false;
+    s_missed_done = 0;
+    mark_state_told();
 }
 
 // Кнопки тривалості паузи
@@ -1300,14 +1445,12 @@ static cJSON *pause_keyboard()
 }
 
 // Чи можна зараз просити PIN; якщо ні — текст відповіді вже в s_msg
-static bool pin_ready(PendKind kind)
+static bool pin_ready(PendKind)
 {
     uint32_t left = 0;
     if (!auth_has_pin()) {
         snprintf(s_msg, sizeof(s_msg),
-                 "❌ %s, причина: PIN-код не задано.\n\nЗадайте його у веб-інтерфейсі: "
-                 "вкладка «Безпека» → «PIN-код для Telegram».",
-                 pend_fail_text(kind));
+                 "Спершу задайте PIN-код: веб-інтерфейс → «Безпека» → «PIN-код для Telegram».");
         return false;
     }
     if (auth_pin_locked(&left)) {
@@ -1338,7 +1481,7 @@ static bool is_admin(const Incoming &in)
 }
 
 // true — ігнорувати команду; 11-та команда за хвилину вмикає блокування
-static bool spam_blocked()
+static bool spam_blocked(const char *chat_id)
 {
     int64_t now = mono_ms();
     if (now < s_spam_until_ms) {
@@ -1362,13 +1505,9 @@ static bool spam_blocked()
     }
     ESP_LOGW(TAG, "Захист від спаму: більше %d команд за хвилину — не відповідаємо %u хв", cfg::kTgSpamLimit,
              (unsigned)(cfg::kTgSpamBlockSec / 60));
-    snprintf(s_msg, sizeof(s_msg),
-             "🚫 <b>Захист від спаму</b>\n\n"
-             "За хвилину надійшло більше %d запитів. Бот не відповідатиме на команди %u хв%s%s%s.\n"
-             "Сповіщення про світло надходять як і раніше, адмін-команди власника працюють.",
-             cfg::kTgSpamLimit, (unsigned)(cfg::kTgSpamBlockSec / 60), until[0] ? " (до " : "", until[0] ? until : "",
-             until[0] ? ")" : "");
-    broadcast(s_msg);
+    snprintf(s_msg, sizeof(s_msg), "🤐 Забагато команд за хвилину, помовчу до %s.\nПро світло напишу, як завжди.",
+             until[0] ? until : "зняття блокування");
+    send_text(chat_id, s_msg);
     return true;
 }
 
@@ -1380,7 +1519,7 @@ static void ask_pin(const Incoming &in, PendKind kind, const char *group, const 
     copy_str(s_pend.group, sizeof(s_pend.group), group);
     s_pend.expires_ms = mono_ms() + static_cast<int64_t>(cfg::kTgPinTtlSec) * 1000;
     snprintf(s_msg, sizeof(s_msg),
-             "🔐 %s\n\nВведіть PIN-код у відповідь на це повідомлення (протягом %u хв). Скасувати — /cancel",
+             "🔐 %s\nНадішліть PIN-код у відповідь на це повідомлення, є %u хв. Передумали — /cancel",
              what, (unsigned)(cfg::kTgPinTtlSec / 60));
     cJSON *m = cJSON_CreateObject();
     if (m) {
@@ -1541,7 +1680,7 @@ static void handle_pin(const Incoming &in)
     Pending p = s_pend;
     if (mono_ms() > p.expires_ms) {
         s_pend.kind = PendKind::None;
-        snprintf(s_msg, sizeof(s_msg), "⌛ %s, причина: час на введення PIN-коду вийшов. Повторіть команду.",
+        snprintf(s_msg, sizeof(s_msg), "⌛ %s: не дочекався PIN-коду. Спробуйте ще раз.",
                  pend_fail_text(p.kind));
         send_text(in.chat_id, s_msg);
         return;
@@ -1551,7 +1690,7 @@ static void handle_pin(const Incoming &in)
     bool just_locked = false;
     AuthResult r = auth_check_pin(in.arg, &left, &lock_s, &just_locked);
     if (r == AuthResult::Wrong) {
-        snprintf(s_msg, sizeof(s_msg), "❌ Невірний PIN-код. Залишилось спроб: %d. Скасувати — /cancel", left);
+        snprintf(s_msg, sizeof(s_msg), "❌ PIN-код не підходить, залишилося спроб: %d. Передумали — /cancel", left);
         send_text(in.chat_id, s_msg);
         return;
     }
@@ -1563,37 +1702,32 @@ static void handle_pin(const Incoming &in)
                 fmt_hhmm(static_cast<int64_t>(time(nullptr)) + lock_s, until, sizeof(until));
             }
             snprintf(s_msg, sizeof(s_msg),
-                     "🔒 <b>Захист адмін-команд</b>\n\n"
-                     "%d невірні PIN-коди поспіль (%s). Адмін-команди (/queue, /region, /reboot, /pause, /resume) "
-                     "заблоковано на %u хв%s%s%s — бот на них не відповідатиме.\n\n"
-                     "Якщо це були не ви — змініть PIN-код у веб-інтерфейсі (вкладка «Безпека»).",
-                     cfg::kTgPinMaxFails, pend_fail_text(p.kind), (unsigned)(cfg::kTgPinLockSec / 60),
-                     until[0] ? " (до " : "", until, until[0] ? ")" : "");
-            broadcast(s_msg);
+                     "🔒 <b>%d неправильні PIN-коди поспіль</b>\nКерування з Telegram закрито на %u хв%s%s%s.\n"
+                     "Якщо це не ви — змініть PIN-код у веб-інтерфейсі («Безпека»).",
+                     cfg::kTgPinMaxFails, (unsigned)(cfg::kTgPinLockSec / 60), until[0] ? " (до " : "", until,
+                     until[0] ? ")" : "");
+            send_text(s_tg.chat_id, s_msg);
         }
         return;
     }
     if (p.kind == PendKind::Region) {
-        SchedInfo before;
-        schedule_get_info(&before);
         if (schedule_set_region(p.region) != ESP_OK) {
-            send_text(in.chat_id, "⚠️ Розташування не змінене, причина: не вдалося зберегти в пам'ять плати.");
+            send_text(in.chat_id, "⚠️ Не вийшло зберегти. Спробуйте ще раз.");
             return;
         }
         SchedInfo si;
         schedule_get_info(&si);
-        snprintf(s_msg, sizeof(s_msg),
-                 "✅ Розташування змінено: %s → <b>%s</b>\n\n"
-                 "Черга: <b>%s</b> — перевірте, чи це ваша черга для нового розташування (%s), інакше змініть її: /queue\n"
-                 "Графік завантажиться за кілька секунд — /powerinfo",
-                 before.region[0] ? schedule_region_name(before.region) : "синхронізацію вимкнено",
-                 schedule_region_name(si.region), si.group, !strcmp(si.region, "kyiv") ? "1.1…60.1" : "1.1…6.2");
+        if (si.group[0]) {
+            snprintf(s_msg, sizeof(s_msg), "✅ %s, черга %s\nЯкщо черга інша — /queue", schedule_region_name(si.region), si.group);
+        } else {
+            snprintf(s_msg, sizeof(s_msg), "✅ %s\nТепер виберіть свою чергу: /queue", schedule_region_name(si.region));
+        }
         send_text(in.chat_id, s_msg);
         return;
     }
     if (p.kind == PendKind::Pause) {
         if (p.minutes && !time_is_synced()) {
-            send_text(in.chat_id, "⚠️ Пауза не ввімкнена, причина: час ще не синхронізовано.");
+            send_text(in.chat_id, "⚠️ Ще не знаю точного часу. Спробуйте за хвилину.");
             return;
         }
         int64_t until = p.minutes ? static_cast<int64_t>(time(nullptr)) + static_cast<int64_t>(p.minutes) * 60
@@ -1603,30 +1737,23 @@ static void handle_pin(const Incoming &in)
         pause_until_text(until, u, sizeof(u));
         ESP_LOGW(TAG, "Пауза з Telegram: %s", u);
         snprintf(s_msg, sizeof(s_msg),
-                 "⏸ <b>Бот на паузі</b> %s (планові роботи)\n\n"
-                 "Сповіщення про світло, графік і службові не надсилаються, команди працюють. "
-                 "Зняти паузу — /resume (власник).",
+                 "⏸ <b>Мовчу %s</b>\nПро світло поки не писатиму, але на запитання відповім. "
+                 "Зняти паузу — /resume.",
                  u);
         broadcast(s_msg);
         return;
     }
     if (p.kind == PendKind::Reboot) {
         ESP_LOGW(TAG, "Перезавантаження з Telegram");
-        send_text(in.chat_id, "🔄 Перезавантажую плату… Після запуску власник отримає повідомлення «HomeLightBot активовано».");
+        send_text(in.chat_id, "🔄 Перезапускаюся, повернуся за хвилину.");
         vTaskDelay(pdMS_TO_TICKS(1000));
         esp_restart();
     }
-    SchedInfo si;
-    schedule_get_info(&si);
-    char old[8];
-    copy_str(old, sizeof(old), si.group);
     if (schedule_set_group(p.group) != ESP_OK) {
-        send_text(in.chat_id, "⚠️ Черга не змінена, причина: не вдалося зберегти в пам'ять плати.");
+        send_text(in.chat_id, "⚠️ Не вийшло зберегти. Спробуйте ще раз.");
         return;
     }
-    snprintf(s_msg, sizeof(s_msg),
-             "✅ Чергу змінено: %s → <b>%s</b>\n\nГрафік нової черги завантажиться за кілька секунд — /powerinfo",
-             old[0] ? old : "—", p.group);
+    snprintf(s_msg, sizeof(s_msg), "✅ Ваша черга тепер %s\nГрафік буде за кілька секунд: /powerinfo", p.group);
     send_text(in.chat_id, s_msg);
 }
 
@@ -1634,7 +1761,14 @@ static void handle_incoming(const Incoming &in)
 {
     s_msg[0] = '\0';
     bool admin = is_admin(in);
-    if (!admin && spam_blocked()) {
+    if (in.cmd == Cmd::Question && in.in_group) {
+        // Коли зникає світло, питають усі одразу — вистачить однієї відповіді на групу
+        static int64_t s_last_ms = -static_cast<int64_t>(cfg::kTgQuestionGapMs);
+        if (mono_ms() - s_last_ms < static_cast<int64_t>(cfg::kTgQuestionGapMs)) {
+            return;
+        }
+        s_last_ms = mono_ms();
+    } else if (!admin && !in.from_owner && spam_blocked(in.chat_id)) {
         return;   // захист від спаму: звичайні команди ігноруємо
     }
     s_msg[0] = '\0';
@@ -1652,8 +1786,7 @@ static void handle_incoming(const Incoming &in)
                    : in.cmd == Cmd::Pause ? PendKind::Pause : PendKind::Reboot;
         if (in.cmd == Cmd::Resume) {
             snprintf(s_msg, sizeof(s_msg),
-                     "❌ Паузу не знято, причина: PIN-код не задано.\n\nЗадайте його у веб-інтерфейсі (вкладка "
-                     "«Безпека») або зніміть паузу командою resume у Serial Monitor.");
+                     "Спершу задайте PIN-код: веб-інтерфейс → «Безпека». Або команда resume у Serial Monitor.");
         } else {
             pin_ready(k);
         }
@@ -1672,11 +1805,10 @@ static void handle_incoming(const Incoming &in)
         schedule_get_info(&si);
         if (!si.region[0]) {
             snprintf(s_msg, sizeof(s_msg),
-                     "🗓 Синхронізацію з графіками ДТЕК вимкнено. Увімкніть її командою /region (виберіть розташування) "
-                     "або у веб-інтерфейсі: «Налаштування синхронізації» → «Графік відключень ДТЕК».");
+                     "Графіки вимкнено. Щоб увімкнути, виберіть, де ви: /region");
             break;
         }
-        snprintf(s_msg, sizeof(s_msg), "🗓 %s, поточна черга: <b>%s</b>\n\nОберіть нову чергу:",
+        snprintf(s_msg, sizeof(s_msg), "%s, черга зараз: <b>%s</b>\nВиберіть свою:",
                  schedule_region_name(si.region), si.group[0] ? si.group : "не задана");
         send_text(in.chat_id, s_msg, queue_keyboard(si.region, si.group, 0));
         return;
@@ -1684,28 +1816,28 @@ static void handle_incoming(const Incoming &in)
     case Cmd::Region: {
         SchedInfo si;
         schedule_get_info(&si);
-        snprintf(s_msg, sizeof(s_msg), "📍 Поточне розташування: <b>%s</b>\n\nОберіть розташування для графіка відключень:",
-                 si.region[0] ? schedule_region_name(si.region) : "синхронізацію з графіками вимкнено");
+        snprintf(s_msg, sizeof(s_msg), "Зараз: <b>%s</b>\nДе ви?",
+                 si.region[0] ? schedule_region_name(si.region) : "графіки вимкнено");
         send_text(in.chat_id, s_msg, region_keyboard(si.region));
         return;
     }
     case Cmd::Pause: {
         int64_t u = s_pause_until.load();
-        char cur[64] = "";
+        char cur[96] = "";
         if (pause_active()) {
             char t[48];
             pause_until_text(u, t, sizeof(t));
-            snprintf(cur, sizeof(cur), "Зараз бот уже на паузі %s.\n\n", t);
+            snprintf(cur, sizeof(cur), "Я вже на паузі %s.\n", t);
         }
         snprintf(s_msg, sizeof(s_msg),
-                 "⏸ %sНа скільки поставити бота на паузу? Сповіщення не надсилатимуться, команди працюватимуть.",
+                 "⏸ %sНа скільки замовкнути?",
                  cur);
         send_text(in.chat_id, s_msg, pause_keyboard());
         return;
     }
     case Cmd::Resume:
         if (!pause_active()) {
-            snprintf(s_msg, sizeof(s_msg), "Бот не на паузі");
+            snprintf(s_msg, sizeof(s_msg), "Я й так не на паузі");
             break;
         }
         end_pause(true);
@@ -1718,62 +1850,43 @@ static void handle_incoming(const Incoming &in)
         break;
     case Cmd::Cancel:
         if (s_pend.kind != PendKind::None) {
-            snprintf(s_msg, sizeof(s_msg), "%s, причина: скасовано власником.", pend_fail_text(s_pend.kind));
+            snprintf(s_msg, sizeof(s_msg), "Гаразд. %s.", pend_fail_text(s_pend.kind));
         } else {
-            snprintf(s_msg, sizeof(s_msg), "Немає команди, що чекає PIN-код");
+            snprintf(s_msg, sizeof(s_msg), "Скасовувати нічого");
         }
         s_pend.kind = PendKind::None;
         break;
     case Cmd::OwnerOnly:
-        snprintf(s_msg, sizeof(s_msg), "🔒 Ця команда лише для власника");
+        snprintf(s_msg, sizeof(s_msg), "🔒 Це може лише власник");
         break;
     case Cmd::Question:
         build_question_reply();
         break;
     case Cmd::Help:
         snprintf(s_msg, sizeof(s_msg),
-                 "👋 Привіт, %s!\n\n"
-                 "Доступні команди:\n"
-                 "/info - Про бота\n"
-                 "/status - Стан системи\n"
-                 "/powerinfo - Електромережа, статистика і графік відключень\n"
-                 "/clear_data - Очистити статистику%s\n"
-                 "/queue - Змінити чергу відключень (власник, PIN-код)\n"
-                 "/region - Змінити розташування: Київ / Київська область (власник, PIN-код)\n"
-                 "/reboot - Перезавантажити плату (власник, PIN-код)\n"
-                 "/pause - Пауза сповіщень на час робіт (власник, PIN-код)\n"
-                 "/resume - Зняти паузу (власник)\n\n"
-                 "💡 Напишіть «Світло?» — бот відповість, чи є світло зараз",
-                 in.name, in.in_group ? " (лише власник)" : "");
+                 "👋 Вітаю%s%s! Я пишу, коли вимикають і вмикають світло.\n\n"
+                 "Спитайте «Світло?» — скажу, чи є воно зараз.\n\n"
+                 "/powerinfo — світло, статистика і графік\n"
+                 "/status — чи все гаразд із платою\n"
+                 "/info — що я вмію\n\n"
+                 "Лише власник, з PIN-кодом:\n"
+                 "/queue — змінити чергу\n"
+                 "/region — Київ чи область\n"
+                 "/pause — помовчати, /resume — знову писати\n"
+                 "/reboot — перезапустити плату\n"
+                 "/clear_data — очистити статистику (без PIN-коду)",
+                 in.name[0] ? ", " : "", in.name);
         break;
     case Cmd::Info:
         snprintf(s_msg, sizeof(s_msg),
-                 "⚡ <b>HomeLightBot</b> v%s (Arduino)\n\n"
-                 "<b>Автоматичний моніторинг електромережі</b>\n\n"
-                 "🤖 Що робить бот:\n"
-                 " • Повідомляє про зникнення та появу світла\n"
-                 " • Рахує час без електрики і зберігає статистику\n"
-                 " • Працює від акумулятора\n"
-                 " • Веб-інтерфейс з налаштуваннями і перевіркою зв'язку\n"
-                 " • Відповідає на «Світло?» і команди — в особистому чаті та в групі\n"
-                 " • Зміна розташування, черги, перезавантаження і пауза з Telegram — з PIN-кодом\n\n"
-                 "🗓 Графік відключень ДТЕК:\n"
-                 " • Відключення <b>за графіком</b> чи <b>не за графіком</b>\n"
-                 " • Світло з'явилося за графіком, раніше чи із запізненням\n"
-                 " • Попередження за 30 хв до відключення\n"
-                 " • Щодня о 08:00 — графік на сьогодні\n"
-                 " • Сповіщення, коли графік оновився\n"
-                 " • Сповіщення про аварійні та екстрені відключення (за оголошенням ДТЕК)\n\n"
-                 "☁️ Бот Cloudflare:\n"
-                 " • Сповіщення, якщо плата годину не на зв'язку (немає світла, інтернету або плата зависла)\n\n"
-                 "🛠 Службові сповіщення:\n"
-                 " • Перехід на літній / зимовий час\n"
-                 " • Тиждень без синхронізації часу\n"
-                 " • Тиждень без оновлення графіка ДТЕК\n"
-                 " • Немає зв'язку з Cloudflare\n"
-                 " • Невдалі спроби входу у веб-інтерфейс\n"
-                 " • Проблеми з пам'яттю\n\n"
-                 "ℹ️ /help — список команд",
+                 "⚡ <b>HomeLightBot</b> %s\n\n"
+                 "Плата вдома стежить за розеткою й пише, коли світло вимкнули і коли дали, та скільки його не було. "
+                 "Працює від акумулятора.\n\n"
+                 "Ще я:\n"
+                 "• попереджаю за 30 хв до вимкнення за графіком\n"
+                 "• о 08:00 надсилаю графік на день і пишу, якщо його змінили\n"
+                 "• повідомляю про аварійні та екстрені відключення\n\n"
+                 "Команди: /help",
                  cfg::kFwVersion);
         break;
     case Cmd::Status:
@@ -1784,13 +1897,13 @@ static void handle_incoming(const Incoming &in)
         break;
     case Cmd::Clear:
         power_monitor_request_clear();
-        snprintf(s_msg, sizeof(s_msg), "🧹 Статистику очищено");
+        snprintf(s_msg, sizeof(s_msg), "Статистику очищено");
         break;
     case Cmd::Denied:
-        snprintf(s_msg, sizeof(s_msg), "🔒 Очистити статистику може лише власник");
+        snprintf(s_msg, sizeof(s_msg), "🔒 Це може лише власник");
         break;
     case Cmd::Unknown:
-        snprintf(s_msg, sizeof(s_msg), "❓ Невідома команда. Список команд: /help");
+        snprintf(s_msg, sizeof(s_msg), "Не зрозумів. Що я вмію: /help");
         break;
     case Cmd::None:
         return;
@@ -1823,10 +1936,11 @@ static void skip_old_updates()
 
 static void poll_commands()
 {
+    static int s_limit = cfg::kTgUpdatesLimit;
     char q[160];
     snprintf(q, sizeof(q),
              "getUpdates?offset=%" PRId64 "&timeout=0&limit=%d&allowed_updates=%%5B%%22message%%22%%2C%%22callback_query%%22%%5D",
-             s_last_update_id + 1, cfg::kTgUpdatesLimit);
+             s_last_update_id + 1, s_limit);
     int status = http_call(q, nullptr);
     if (status != 200) {
         if (status > 0) {
@@ -1834,6 +1948,11 @@ static void poll_commands()
         }
         return;
     }
+    if (s_rx_trunc && s_limit > 1) {
+        s_limit = 1;   // не вмістилося: перечитаємо по одному, щоб через чуже довге повідомлення не губити команди
+        return;
+    }
+    s_limit = cfg::kTgUpdatesLimit;
     static Incoming in[cfg::kTgUpdatesLimit];   // не на стеку: лише задача telegram
     int n = parse_updates(in, cfg::kTgUpdatesLimit);
     for (int i = 0; i < n; i++) {
@@ -1843,7 +1962,7 @@ static void poll_commands()
 
 static void do_test()
 {
-    snprintf(s_msg, sizeof(s_msg), "✅ <b>Тестове повідомлення HomeLightBot</b>\n\nНалаштування Telegram працюють.");
+    snprintf(s_msg, sizeof(s_msg), "✅ Перевірка: Telegram працює.");
     bool ok = send_text(s_tg.chat_id, s_msg) == 200;
     if (s_tg.group_id[0]) {
         ok = (send_text(s_tg.group_id, s_msg) == 200) && ok;
@@ -1857,7 +1976,7 @@ static void do_test()
 // ---------------------------------------------------------------------------
 static std::atomic<bool> s_check_req{false};
 static std::atomic<int> s_check_state{static_cast<int>(TgTestResult::None)};
-static char s_check_text[200];   // пише лише задача telegram, до зміни s_check_state
+static char s_check_text[320];   // пише лише задача telegram, до зміни s_check_state
 
 static void check_done(bool ok, const char *text)
 {
@@ -1924,8 +2043,8 @@ static void do_check()
     }
     char bot[40];
     json_str_field("username", bot, sizeof(bot));
-    char owner[80];
-    char group[80] = "";
+    char owner[128];
+    char group[128] = "";
     check_chat(s_tg.chat_id, false, owner, sizeof(owner));
     if (s_tg.group_id[0]) {
         check_chat(s_tg.group_id, true, group, sizeof(group));
@@ -1991,10 +2110,8 @@ static void telegram_task(void *)
 
         int64_t now = mono_ms();
         if (!g_have_ip) {
+            s_no_ip_us = esp_timer_get_time();
             ip_since_ms = -1;
-            if (s_has_cur) {
-                s_cur.deferred = true;
-            }
             if (s_check_req.exchange(false)) {
                 check_done(false, "немає підключення до Wi-Fi");
             }
@@ -2004,12 +2121,23 @@ static void telegram_task(void *)
             ip_since_ms = now;
             next_send_ms = 0;
         }
-        // Без точного часу перевірка сертифіката api.telegram.org однаково не пройде
+        // Чекаємо на NTP; якщо мовчить — беремо час із заголовка Date відповіді Telegram. Самому TLS час не
+        // потрібен: строк дії сертифікатів у ядрі Arduino не перевіряється (MBEDTLS_HAVE_TIME_DATE вимкнено)
         if (!time_is_synced()) {
-            if (s_check_req.exchange(false)) {
-                check_done(false, "час ще не синхронізовано (NTP) — без нього сертифікат Telegram не перевірити");
+            if (now - ip_since_ms < static_cast<int64_t>(cfg::kTgWaitSntpMs)) {
+                continue;
             }
-            continue;
+            if (now >= next_poll_ms) {
+                http_call("getMe", nullptr);
+                next_poll_ms = mono_ms() + cfg::kTgRetryMs;
+            }
+            if (!time_is_synced()) {
+                if (s_check_req.exchange(false)) {
+                    check_done(false, "немає з'єднання з api.telegram.org");
+                }
+                continue;
+            }
+            next_poll_ms = 0;
         }
 
         // Пауза: зняти на вимогу (Serial Monitor) або коли минув час
@@ -2023,24 +2151,20 @@ static void telegram_task(void *)
             }
         }
 
+        report_missed_power();
+
         // 1) Сповіщення про світло — найвищий пріоритет
         if (!s_has_cur && xQueueReceive(s_queue, &s_cur, 0) == pdTRUE) {
             s_has_cur = true;
         }
-        if (s_has_cur && now >= next_send_ms) {
-            // Даємо SNTP трохи часу після підключення, щоб не писати «час уточнюється»
-            bool wait_time = event_needs_time(s_cur) && !time_is_synced() &&
-                             (now - ip_since_ms) < static_cast<int64_t>(cfg::kTgWaitSntpMs);
-            if (!wait_time) {
-                if (send_event(s_cur)) {
-                    s_has_cur = false;
-                    busy = true;   // одразу беремо наступну подію з черги
-                    continue;
-                }
-                s_cur.deferred = true;
-                next_send_ms = now + cfg::kTgRetryMs;
-                ESP_LOGW(TAG, "Надсилання не вдалося, повтор через %u с", (unsigned)(cfg::kTgRetryMs / 1000));
+        if (s_has_cur && now >= next_send_ms && !off_outdated(s_cur)) {
+            if (send_event(s_cur)) {
+                s_has_cur = false;
+                busy = true;   // одразу беремо наступну подію з черги
+                continue;
             }
+            next_send_ms = mono_ms() + cfg::kTgRetryMs;
+            ESP_LOGW(TAG, "Надсилання не вдалося, повтор через %u с", (unsigned)(cfg::kTgRetryMs / 1000));
         }
 
         // 2) Тестове повідомлення з веб-інтерфейсу
@@ -2070,6 +2194,9 @@ void telegram_init()
     int64_t pu = 0;
     storage_load_pause(&pu);
     s_pause_until = pu;
+    int64_t by_ota = 0;
+    storage_get_i64("ota_pause", &by_ota);
+    s_pause_ota = by_ota != 0;
     if (pu) {
         ESP_LOGW(TAG, "Бот на паузі (до %s)", pu == kPauseForever ? "/resume" : "заданого часу");
     }
@@ -2079,12 +2206,15 @@ int64_t telegram_pause_until() { return s_pause_until.load(); }
 
 bool telegram_paused() { return pause_active(); }
 
+bool telegram_stats_frozen() { return pause_active() && !s_pause_ota; }
+
 bool telegram_pause_for_update(int64_t until)
 {
     if (pause_active()) {
         return false;
     }
     set_pause(until);
+    s_pause_ota = true;
     ESP_LOGW(TAG, "Пауза на час оновлення прошивки");
     return true;
 }
