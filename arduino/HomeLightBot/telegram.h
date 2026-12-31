@@ -65,6 +65,8 @@ void telegram_request_test();
 TgTestResult telegram_test_result();
 // Перевірка зв'язку без повідомлень у чат (токен, власник, група)
 void telegram_request_check();
+// Звільнити ~35 КБ перед іншим TLS-з'єднанням. Викликати, тримаючи g_tls_mutex
+void telegram_close_idle();
 TgTestResult telegram_check_result(char *text, size_t size);
 void telegram_notify_settings_changed();
 

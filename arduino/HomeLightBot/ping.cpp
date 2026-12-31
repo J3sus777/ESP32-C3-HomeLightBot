@@ -284,6 +284,7 @@ void ping_poll()
         snprintf(err, sizeof(err), "мало пам'яті для TLS");
     } else {
         xSemaphoreTake(g_tls_mutex, portMAX_DELAY);   // не тримаємо два TLS-з'єднання одночасно
+        telegram_close_idle();
         ok = do_ping(url, err, sizeof(err));
         xSemaphoreGive(g_tls_mutex);
     }

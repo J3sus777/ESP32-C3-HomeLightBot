@@ -711,6 +711,7 @@ void channel_poll(uint32_t gen)
         snprintf(err, sizeof(err), "мало пам'яті для TLS");
     } else {
         xSemaphoreTake(g_tls_mutex, portMAX_DELAY);
+        telegram_close_idle();
         ok = fetch_channel(gen, err, sizeof(err));
         xSemaphoreGive(g_tls_mutex);
     }
@@ -1084,6 +1085,7 @@ void sched_task(void *)
         }
         char err[64] = "";
         xSemaphoreTake(g_tls_mutex, portMAX_DELAY);   // не тримаємо два TLS-з'єднання одночасно
+        telegram_close_idle();
         bool parsed = false;
         bool ok = fetch(region, group, &fresh, err, sizeof(err), &parsed);
         xSemaphoreGive(g_tls_mutex);

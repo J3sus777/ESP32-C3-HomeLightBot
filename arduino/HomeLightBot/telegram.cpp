@@ -102,6 +102,13 @@ static void close_client()
     }
 }
 
+void telegram_close_idle()
+{
+    if (s_client) {
+        esp_http_client_close(s_client);   // наступний запит під'єднається знову
+    }
+}
+
 static bool ensure_client()
 {
     if (s_client) {
@@ -130,8 +137,11 @@ static int http_call(const char *method_and_query, const char *json_body)
     int status = -1;
     // Друга спроба — лише якщо збій на повторно використаному з'єднанні (keep-alive закрито)
     for (int attempt = 0; attempt < 2; attempt++) {
+        // М'ютекс — на весь запит: поза ним інша задача може закрити з'єднання (telegram_close_idle)
+        xSemaphoreTake(g_tls_mutex, portMAX_DELAY);   // графік може саме завантажуватися
         bool reused = s_client != nullptr;
         if (!ensure_client()) {
+            xSemaphoreGive(g_tls_mutex);
             break;
         }
         esp_http_client_set_url(s_client, s_url);
@@ -148,19 +158,19 @@ static int http_call(const char *method_and_query, const char *json_body)
         s_rx_trunc = false;
         s_rx[0] = '\0';
 
-        xSemaphoreTake(g_tls_mutex, portMAX_DELAY);   // графік може саме завантажуватися
         esp_err_t err = esp_http_client_perform(s_client);
-        xSemaphoreGive(g_tls_mutex);
         if (err == ESP_OK) {
             status = esp_http_client_get_status_code(s_client);
             if (low_heap()) {
                 // Мало пам'яті — не тримаємо TLS-з'єднання між запитами
                 esp_http_client_close(s_client);
             }
+            xSemaphoreGive(g_tls_mutex);
             break;
         }
         ESP_LOGW(TAG, "Запит не вдався: %s", esp_err_to_name(err));
         close_client();
+        xSemaphoreGive(g_tls_mutex);
         if (!reused || !g_have_ip) {
             break;
         }
@@ -2082,7 +2092,9 @@ static void telegram_task(void *)
             access_drop();
             s_bot_name[0] = '\0';   // токен міг змінитися — username перечитаємо
             idle_logged = false;
+            xSemaphoreTake(g_tls_mutex, portMAX_DELAY);
             close_client();
+            xSemaphoreGive(g_tls_mutex);
         }
         if (s_tg.token[0] == '\0' || s_tg.chat_id[0] == '\0') {
             if (!idle_logged) {
