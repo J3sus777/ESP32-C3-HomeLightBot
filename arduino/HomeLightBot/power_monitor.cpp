@@ -1,6 +1,7 @@
 #include "power_monitor.h"
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 
@@ -240,6 +241,13 @@ void power_log_info(PowerLogInfo *out)
         out->today++;
         out->month++;
     }
+    xSemaphoreGive(s_log_mtx);
+}
+
+void power_log_report(char *buf, size_t size)
+{
+    xSemaphoreTake(s_log_mtx, portMAX_DELAY);
+    plog_report(s_log, static_cast<int64_t>(time(nullptr)), buf, size);
     xSemaphoreGive(s_log_mtx);
 }
 

@@ -22,6 +22,7 @@ struct PowerLogInfo {
     int64_t last_outage_ts;   // початок останнього відключення; світла немає — попереднього. 0 — немає в журналі
 };
 void power_log_info(PowerLogInfo *out);
+void power_log_report(char *buf, size_t size);   // текст кнопки «Звіт»
 
 void log_heap(const char *where);
 

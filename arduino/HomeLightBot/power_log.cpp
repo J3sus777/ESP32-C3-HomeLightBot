@@ -1,5 +1,7 @@
 #include "power_log.h"
 
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 
@@ -108,3 +110,146 @@ static int64_t day_start(int64_t ts, bool month)
 
 int64_t plog_day_start(int64_t ts) { return day_start(ts, false); }
 int64_t plog_month_start(int64_t ts) { return day_start(ts, true); }
+
+// ---------------------------------------------------------------------------
+// Звіт
+// ---------------------------------------------------------------------------
+static void append(char *buf, size_t size, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void append(char *buf, size_t size, const char *fmt, ...)
+{
+    const size_t n = strlen(buf);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf + n, size - n, fmt, ap);
+    va_end(ap);
+}
+
+static void append_time(char *buf, size_t size, const char *fmt, int64_t ts)
+{
+    const time_t t = static_cast<time_t>(ts);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    const size_t n = strlen(buf);
+    if (strftime(buf + n, size - n, fmt, &tm) == 0) {
+        buf[n] = '\0';   // не вмістилося
+    }
+}
+
+// Рахуємо за годинником: з 13:30 до 18:33 — рівно 5 год 3 хв, хоч би які були секунди
+static int64_t minute(int64_t ts) { return ts / 60; }
+
+// "14 год 33 хв"; від доби — лише години: "107 год"
+static void append_span(char *buf, size_t size, int64_t min)
+{
+    if (min >= 24 * 60) {
+        append(buf, size, "%ld год", static_cast<long>((min + 30) / 60));
+    } else if (min >= 60 && min % 60) {
+        append(buf, size, "%d год %d хв", static_cast<int>(min / 60), static_cast<int>(min % 60));
+    } else if (min >= 60) {
+        append(buf, size, "%d год", static_cast<int>(min / 60));
+    } else if (min > 0) {
+        append(buf, size, "%d хв", static_cast<int>(min));
+    } else {
+        append(buf, size, "менше хвилини");
+    }
+}
+
+static void append_share(char *buf, size_t size, const char *what, int64_t min, int pct)
+{
+    if (min <= 0) {
+        return;
+    }
+    append(buf, size, "\n%s ", what);
+    append_span(buf, size, min);
+    if (pct > 0) {
+        append(buf, size, " (%d %%)", pct);
+    } else {
+        append(buf, size, " (менше 1 %%)");
+    }
+}
+
+static void append_period(char *buf, size_t size, const PowerLog &l, const char *title, int64_t from, int64_t now,
+                          bool today)
+{
+    const int64_t first = plog_ts(l.rec[0]);
+    append(buf, size, "\n\n<b>%s", title);
+    if (minute(first) > minute(from)) {   // журнал коротший за період
+        append(buf, size, ", дані з ");
+        append_time(buf, size, today ? "%H:%M" : "%d.%m", first);
+    }
+    append(buf, size, "</b>");
+
+    int64_t sum[4] = {};          // хвилини за станом
+    unsigned cnt = 0;
+    int64_t longest = -1;
+    int64_t longest_ts = 0;
+    int64_t earlier = 0;          // відключення, що почалося до періоду
+    for (size_t i = 0; i < l.n; i++) {
+        const int64_t a = plog_ts(l.rec[i]);
+        int64_t b = i + 1 < l.n ? plog_ts(l.rec[i + 1]) : now;
+        b = b > now ? now : b;
+        if (a > now || b < from) {
+            continue;
+        }
+        const LogState st = plog_state(l.rec[i]);
+        const int64_t span = minute(b) - minute(a > from ? a : from);
+        sum[static_cast<int>(st) & 3] += span;
+        if (st != LogState::Off) {
+            continue;
+        }
+        if (a >= from) {
+            cnt++;
+            if (minute(b) - minute(a) > longest) {
+                longest = minute(b) - minute(a);
+                longest_ts = a;
+            }
+        } else if (span > 0) {
+            earlier = a;
+        }
+    }
+    const int64_t on = sum[static_cast<int>(LogState::On)];
+    const int64_t off = sum[static_cast<int>(LogState::Off)];
+    const int64_t none = sum[static_cast<int>(LogState::NoData)];
+    const int64_t known = on + off;   // відсоток — лише від часу, за який є дані
+    const int off_pct = known > 0 ? static_cast<int>((off * 200 + known) / (known * 2)) : 0;
+    append_share(buf, size, "🟢 Було", on, 100 - off_pct);
+    append_share(buf, size, "🔴 Не було", off, off_pct);
+    if (none > 0) {
+        append(buf, size, "\n⚪ Немає даних ");
+        append_span(buf, size, none);
+    }
+    if (cnt > 0) {
+        const unsigned d = cnt % 10;
+        const unsigned h = cnt % 100;
+        append(buf, size, "\nВимикали %u %s", cnt, d >= 2 && d <= 4 && (h < 12 || h > 14) ? "рази" : d == 1 && h != 11 ? "раз" : "разів");
+        if (!today) {
+            append(buf, size, ", найдовше — ");
+            append_span(buf, size, longest);
+            append_time(buf, size, " (%d.%m)", longest_ts);
+        }
+    } else if (earlier) {
+        append_time(buf, size, "\nВимкнули ще %d.%m о %H:%M", earlier);
+    } else if (known > 0) {
+        append(buf, size, "\nНе вимикали");
+    }
+}
+
+void plog_report(const PowerLog &l, int64_t now, char *buf, size_t size)
+{
+    snprintf(buf, size, "📊 <b>Звіт</b>");
+    if (l.n == 0) {
+        append(buf, size, "\n\nДаних ще немає");
+        return;
+    }
+    static const char *const kMonths[] = {"Січень", "Лютий", "Березень", "Квітень", "Травень", "Червень",
+                                          "Липень", "Серпень", "Вересень", "Жовтень", "Листопад", "Грудень"};
+    const time_t t = static_cast<time_t>(now);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    const char *month = kMonths[tm.tm_mon];
+    append_period(buf, size, l, "Сьогодні", plog_day_start(now), now, true);
+    tm.tm_mday -= 7;   // та сама година тиждень тому
+    tm.tm_isdst = -1;
+    append_period(buf, size, l, "7 днів", static_cast<int64_t>(mktime(&tm)), now, false);
+    append_period(buf, size, l, month, plog_month_start(now), now, false);
+}

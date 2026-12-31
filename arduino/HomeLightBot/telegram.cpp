@@ -1352,10 +1352,21 @@ static cJSON *confirm_keyboard(const char *yes, const char *no)
     return m;
 }
 
+static constexpr const char *kReportBtn = "rep";
+
+// Під /powerinfo: «Звіт» відкритий для всіх
+static cJSON *report_keyboard()
+{
+    cJSON *m = cJSON_CreateObject();
+    add_btn(add_row(cJSON_AddArrayToObject(m, "inline_keyboard")), "📊 Звіт", kReportBtn);
+    return m;
+}
+
 static cJSON *status_keyboard()
 {
     cJSON *m = cJSON_CreateObject();
     cJSON *rows = cJSON_AddArrayToObject(m, "inline_keyboard");
+    add_btn(add_row(rows), "📊 Звіт", kReportBtn);
     cJSON *row = add_row(rows);
     add_btn(row, "🔢 Змінити чергу", "m:q");
     add_btn(row, "📍 Змінити регіон", "m:g");
@@ -1694,8 +1705,27 @@ static void run_button(const Incoming &in)
     }
 }
 
+static void handle_report(const Incoming &in)
+{
+    if (in.in_group) {   // натискають усі одразу — вистачить одного звіту на групу
+        static int64_t s_last_ms = -static_cast<int64_t>(cfg::kTgQuestionGapMs);
+        if (mono_ms() - s_last_ms < static_cast<int64_t>(cfg::kTgQuestionGapMs)) {
+            answer_callback(in.cb_id, "Звіт щойно надіслано", false);
+            return;
+        }
+        s_last_ms = mono_ms();
+    }
+    ack(in);
+    power_log_report(s_msg, sizeof(s_msg));
+    send_text(in.chat_id, s_msg);
+}
+
 static void handle_button(const Incoming &in)
 {
+    if (!strcmp(in.arg, kReportBtn)) {
+        handle_report(in);
+        return;
+    }
     if (in.in_group) {   // кнопки вибору, що лишилися від версії 2.0.1
         answer_callback(in.cb_id, "Відкрийте /status в особистому чаті зі мною", true);
         return;
@@ -1855,13 +1885,15 @@ static void handle_incoming(const Incoming &in)
                  "Ще я:\n"
                  "• попереджаю за 30 хв до вимкнення за графіком\n"
                  "• о 08:00 надсилаю графік на день і пишу, якщо його змінили\n"
-                 "• повідомляю про аварійні та екстрені відключення\n\n"
+                 "• повідомляю про аварійні та екстрені відключення\n"
+                 "• рахую, скільки світла було за день, тиждень і місяць\n\n"
                  "Команди: /help",
                  cfg::kFwVersion);
         break;
     case Cmd::PowerInfo:
         build_powerinfo_reply();
-        break;
+        send_text(in.chat_id, s_msg, report_keyboard());
+        return;
     case Cmd::Unknown:
         snprintf(s_msg, sizeof(s_msg), "Не зрозумів. Що я вмію: /help");
         break;

@@ -54,7 +54,7 @@ constexpr uint32_t kTgTaskStack = 7168;
 constexpr uint32_t kTgWaitSntpMs = 15000;         // чекати SNTP; далі час беремо із заголовка Date від Telegram
 constexpr int64_t kTgCmdMaxAgeSec = 5 * 60;       // старіші команди (чекали, поки не було зв'язку) пропускаємо
 constexpr int64_t kTgLateSec = 60;                // сповіщення про світло чекало довше — пишемо причину
-constexpr uint32_t kTgQuestionGapMs = 10000;      // «Світло?» у групі: одна відповідь на всіх
+constexpr uint32_t kTgQuestionGapMs = 10000;      // «Світло?» і «Звіт» у групі: одна відповідь на всіх
 constexpr int kQuietFromHour = 23;                // графік і службові — без звуку вночі
 constexpr int kQuietToHour = 7;
 
