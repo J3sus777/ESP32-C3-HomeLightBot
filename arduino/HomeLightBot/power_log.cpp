@@ -168,16 +168,8 @@ static void append_share(char *buf, size_t size, const char *what, int64_t min, 
     }
 }
 
-static void append_period(char *buf, size_t size, const PowerLog &l, const char *title, int64_t from, int64_t now,
-                          bool today)
+static void append_period(char *buf, size_t size, const PowerLog &l, int64_t from, int64_t now, bool today)
 {
-    const int64_t first = plog_ts(l.rec[0]);
-    append(buf, size, "\n\n<b>%s", title);
-    if (minute(first) > minute(from)) {   // журнал коротший за період
-        append(buf, size, ", дані з ");
-        append_time(buf, size, today ? "%H:%M" : "%d.%m", first);
-    }
-    append(buf, size, "</b>");
 
     int64_t sum[4] = {};          // хвилини за станом
     unsigned cnt = 0;
@@ -234,22 +226,40 @@ static void append_period(char *buf, size_t size, const PowerLog &l, const char 
     }
 }
 
-void plog_report(const PowerLog &l, int64_t now, char *buf, size_t size)
+void plog_report(const PowerLog &l, int64_t now, LogReport kind, char *buf, size_t size)
 {
-    snprintf(buf, size, "📊 <b>Звіт</b>");
-    if (l.n == 0) {
-        append(buf, size, "\n\nДаних ще немає");
-        return;
-    }
+    static const char *const kTitles[] = {"Звіт відключень за сьогодні", "Щоденний звіт", "Тижневий звіт", "Місячний звіт"};
     static const char *const kMonths[] = {"Січень", "Лютий", "Березень", "Квітень", "Травень", "Червень",
                                           "Липень", "Серпень", "Вересень", "Жовтень", "Листопад", "Грудень"};
+    snprintf(buf, size, "📊 <b>%s</b>\n", kTitles[static_cast<int>(kind)]);
+    if (l.n == 0) {
+        append(buf, size, "\nДаних ще немає");
+        return;
+    }
+    const bool today = kind == LogReport::Today || kind == LogReport::Daily;
     const time_t t = static_cast<time_t>(now);
     struct tm tm;
     localtime_r(&t, &tm);
-    const char *month = kMonths[tm.tm_mon];
-    append_period(buf, size, l, "Сьогодні", plog_day_start(now), now, true);
-    tm.tm_mday -= 7;   // та сама година тиждень тому
-    tm.tm_isdst = -1;
-    append_period(buf, size, l, "7 днів", static_cast<int64_t>(mktime(&tm)), now, false);
-    append_period(buf, size, l, month, plog_month_start(now), now, false);
+    int64_t from = plog_day_start(now);
+    if (kind == LogReport::Daily) {
+        append_time(buf, size, "Сьогодні, %d.%m", now);
+    } else if (kind == LogReport::Weekly) {
+        tm.tm_mday -= 7;   // та сама година тиждень тому
+        tm.tm_isdst = -1;
+        from = static_cast<int64_t>(mktime(&tm));
+        append_time(buf, size, "7 днів: %d.%m", from);
+        append_time(buf, size, "–%d.%m", now);
+    } else if (kind == LogReport::Monthly) {
+        from = plog_month_start(now);
+        append(buf, size, "%s", kMonths[tm.tm_mon]);
+    }
+    const int64_t first = plog_ts(l.rec[0]);
+    if (minute(first) > minute(from)) {   // журнал коротший за період
+        append(buf, size, kind == LogReport::Today ? "Дані з " : ", дані з ");
+        append_time(buf, size, today ? "%H:%M" : "%d.%m", first);
+        append(buf, size, "\n");
+    } else if (kind != LogReport::Today) {
+        append(buf, size, "\n");
+    }
+    append_period(buf, size, l, from, now, today);
 }

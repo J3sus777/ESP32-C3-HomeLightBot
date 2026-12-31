@@ -244,10 +244,10 @@ void power_log_info(PowerLogInfo *out)
     xSemaphoreGive(s_log_mtx);
 }
 
-void power_log_report(char *buf, size_t size)
+void power_log_report(LogReport kind, char *buf, size_t size)
 {
     xSemaphoreTake(s_log_mtx, portMAX_DELAY);
-    plog_report(s_log, static_cast<int64_t>(time(nullptr)), buf, size);
+    plog_report(s_log, static_cast<int64_t>(time(nullptr)), kind, buf, size);
     xSemaphoreGive(s_log_mtx);
 }
 

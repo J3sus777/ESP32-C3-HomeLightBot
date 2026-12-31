@@ -11,12 +11,12 @@ struct SimOut {
     char method[24];
     char chat[24];
     char text[2100];
-    char body[2600];   // JSON повністю
+    char body[3200];   // JSON повністю
 };
 
 struct SimUpd {
     int64_t id, t;
-    char json[600];
+    char json[12000];
 };
 
 struct SimNvs {
@@ -45,7 +45,7 @@ struct World {
     int nvs_fail;            // стільки наступних записів журналу не вдасться
     size_t out_n, upd_n, nvs_n;
     int64_t upd_id;
-    size_t max_text, max_body;
+    size_t max_text, max_body, max_upd;
     SimOut out[400];
     SimUpd upd[300];
     SimNvs nvs[64];

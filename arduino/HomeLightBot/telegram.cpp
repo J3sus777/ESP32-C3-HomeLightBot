@@ -991,15 +991,17 @@ static int parse_updates(Incoming *out, int max_out)
     return count;
 }
 
-// «🔴 Світло відсутнє», ⏳ (якщо hint), «🕐 Час відключення: 13:30 (5 год 3 хв)»
-static void append_state(const PowerState &st, bool hint)
+static void append_state_hint(const PowerState &st)
+{
+    // Початок відключення втрачено — вважаємо, що воно почалося не пізніше запуску плати
+    const int64_t off = time_resolve(st.stats.off_ts, st.off_mono_us);
+    append_hint(st.power_on, off > 0 ? off : time_resolve(st.boot_ts, st.boot_mono_us));
+}
+
+// «🕐 Час відключення: 13:30 (5 год 3 хв)»
+static void append_since(const PowerState &st)
 {
     const int64_t off = time_resolve(st.stats.off_ts, st.off_mono_us);
-    append(s_msg, sizeof(s_msg), "%s <b>%s</b>", st.power_on ? "🟢" : "🔴", st.power_on ? kLightOn : kLightOff);
-    if (hint) {
-        // Початок відключення втрачено — вважаємо, що воно почалося не пізніше запуску плати
-        append_hint(st.power_on, off > 0 ? off : time_resolve(st.boot_ts, st.boot_mono_us));
-    }
     char d[64];
     char at[32];
     power_fmt_state_duration(st, d, sizeof(d));
@@ -1007,6 +1009,16 @@ static void append_state(const PowerState &st, bool hint)
     const int64_t age = power_state_age_s(st);
     append(s_msg, sizeof(s_msg), "\n🕐 Час %s: %s (%s)", st.power_on ? "увімкнення" : "відключення",
            at[0] ? at : "невідомо", at[0] && age >= 0 && age < 60 ? "щойно" : d);
+}
+
+// «🔴 Світло відсутнє», ⏳ (якщо hint), «🕐 Час відключення: 13:30 (5 год 3 хв)»
+static void append_state(const PowerState &st, bool hint)
+{
+    append(s_msg, sizeof(s_msg), "%s <b>%s</b>", st.power_on ? "🟢" : "🔴", st.power_on ? kLightOn : kLightOff);
+    if (hint) {
+        append_state_hint(st);
+    }
+    append_since(st);
 }
 
 static void build_question_reply()
@@ -1017,7 +1029,7 @@ static void build_question_reply()
     append_state(st, true);
 }
 
-// Графік одного дня у /powerinfo
+// Графік одного дня у /powerinfo і /status
 static void append_powerinfo_day(int day_offset)
 {
     char day[256];
@@ -1362,24 +1374,62 @@ static cJSON *confirm_keyboard(const char *yes, const char *no)
     return m;
 }
 
+// Звіти відкриті для всіх, без PIN-коду. «rep» — під /powerinfo
 static constexpr const char *kReportBtn = "rep";
+static constexpr const char *kReportMenuBtn = "rep:?";
 
-// Під /powerinfo: «Звіт» відкритий для всіх
 static cJSON *report_keyboard()
 {
     cJSON *m = cJSON_CreateObject();
-    add_btn(add_row(cJSON_AddArrayToObject(m, "inline_keyboard")), "📊 Звіт", kReportBtn);
+    add_btn(add_row(cJSON_AddArrayToObject(m, "inline_keyboard")), "📊 Звіт відключень за сьогодні", kReportBtn);
     return m;
 }
 
-static cJSON *status_keyboard()
+static cJSON *report_menu_keyboard()
 {
     cJSON *m = cJSON_CreateObject();
     cJSON *rows = cJSON_AddArrayToObject(m, "inline_keyboard");
-    add_btn(add_row(rows), "📊 Звіт", kReportBtn);
+    add_btn(add_row(rows), "Щоденний звіт", "rep:d");
+    add_btn(add_row(rows), "Тижневий звіт", "rep:w");
+    add_btn(add_row(rows), "Місячний звіт", "rep:m");
+    return m;
+}
+
+// Райони області (поточний — з ✅)
+static cJSON *district_keyboard(int cur)
+{
+    cJSON *m = cJSON_CreateObject();
+    cJSON *rows = cJSON_AddArrayToObject(m, "inline_keyboard");
+    cJSON *row = nullptr;
+    for (int i = 1; i <= kDtekDistricts + 1; i++) {
+        const int n = i <= kDtekDistricts ? i : 0;   // «Вся область» — останньою
+        if (i % 2) {
+            row = add_row(rows);
+        }
+        char label[48];
+        char data[8];
+        snprintf(label, sizeof(label), "%s%s", n == cur ? "✅ " : "", n ? dtek_district_name(n) : "Вся область");
+        snprintf(data, sizeof(data), "a:%d", n);
+        add_btn(row, label, data);
+    }
+    add_btn(add_row(rows), "Скасувати", "a:x");
+    return m;
+}
+
+static cJSON *status_keyboard(bool oblast)
+{
+    cJSON *m = cJSON_CreateObject();
+    cJSON *rows = cJSON_AddArrayToObject(m, "inline_keyboard");
+    add_btn(add_row(rows), "📊 Звіт", kReportMenuBtn);
     cJSON *row = add_row(rows);
     add_btn(row, "🔢 Змінити чергу", "m:q");
+    if (oblast) {   // райони є лише в області
+        row = add_row(rows);
+    }
     add_btn(row, "📍 Змінити регіон", "m:g");
+    if (oblast) {
+        add_btn(row, "🏘 Змінити р-н", "m:a");
+    }
     row = add_row(rows);
     if (pause_active()) {
         add_btn(row, "▶️ Зняти паузу", "m:u");
@@ -1506,14 +1556,21 @@ static void build_status_reply()
     }
     PowerState st;
     state_get_power(&st);
-    append(s_msg, sizeof(s_msg), "\n\n⚡ <b>Світло та графік</b>\n%s %s\n🔢 Черга: %s\n📊 Відключень: ",
-           st.power_on ? "🟢" : "🔴", st.power_on ? kLightOn : kLightOff, si.group[0] ? si.group : "не вибрано");
+    append(s_msg, sizeof(s_msg), "\n\n⚡ <b>Світло та графік</b>\n%s %s",
+           st.power_on ? "🟢" : "🔴", st.power_on ? kLightOn : kLightOff);
+    append_since(st);
+    append_state_hint(st);
+    append(s_msg, sizeof(s_msg), "\n🔢 Черга: %s\n📊 Відключень: ", si.group[0] ? si.group : "не вибрано");
     PowerLogInfo li;
     power_log_info(&li);
     if (li.month || st.stats.outage_cnt) {
         append(s_msg, sizeof(s_msg), "%u за місяць, %u всього", li.month, static_cast<unsigned>(st.stats.outage_cnt));
     } else {
         append(s_msg, sizeof(s_msg), "ще не було");
+    }
+    if (si.group[0]) {
+        append_powerinfo_day(0);
+        append_powerinfo_day(1);
     }
 
     const int rssi = net_get_rssi();
@@ -1605,8 +1662,15 @@ static void poll_link_tests()
         const int st = schedule_check_result(text, sizeof(text));
         if (st >= 2 || mono_ms() > s_dtek_until_ms) {
             s_dtek_until_ms = 0;
-            snprintf(s_msg, sizeof(s_msg), "🗓 <b>ДТЕК тест</b>\n%s: %s", st == 2 ? "✅ Зв'язок є" : "❌ Немає зв'язку",
-                     st >= 2 ? text : "перевірка не завершилася вчасно");
+            // Канал перечитується тим самим запитом, перед дзеркалом
+            char ch_err[64];
+            const bool ch_ok = schedule_channel_info(ch_err, sizeof(ch_err)) > 0 && !ch_err[0];
+            if (st < 2) {
+                copy_str(s_msg, sizeof(s_msg), "🗓 <b>ДТЕК тест</b>\n❌ Перевірка не завершилася вчасно");
+            } else {
+                snprintf(s_msg, sizeof(s_msg), "🗓 <b>ДТЕК тест</b>\n%s Дзеркало ДТЕК: %s\n%s Канал ДТЕК: %s", st == 2 ? "✅" : "❌",
+                         text, ch_ok ? "✅" : "❌", ch_ok ? "прочитано" : ch_err[0] ? ch_err : "ще не прочитано");
+            }
             send_text(s_tg.chat_id, s_msg);
         }
     }
@@ -1619,6 +1683,7 @@ static const char *action_name(const char *arg)
     switch (k) {
     case 'q': case 'r': return "Зміна черги";
     case 'g': return "Зміна регіону";
+    case 'a': return "Зміна району";
     case 'p': return "Пауза";
     case 'u': return "Зняти паузу";
     case 'b': return "Перезавантаження плати";
@@ -1721,6 +1786,30 @@ static void start_pause(const Incoming &in, const char *minutes)
     broadcast(s_msg);
 }
 
+static void set_district(const Incoming &in, const SchedInfo &si, const char *v)
+{
+    const int n = v[0] - '0';
+    if (strcmp(si.region, "kyiv-region") || n < 0 || n > kDtekDistricts || v[1]) {
+        note(in, "Райони є лише в Київській області");
+        return;
+    }
+    if (n == schedule_district()) {
+        note(in, "Уже вибрано");
+        return;
+    }
+    ack(in);
+    if (schedule_set_district(n) != ESP_OK) {
+        send_text(in.chat_id, "⚠️ Не вийшло зберегти. Спробуйте ще раз.");
+        return;
+    }
+    if (n) {
+        snprintf(s_msg, sizeof(s_msg), "✅ Ваш район тепер %s", dtek_district_name(n));
+        send_text(in.chat_id, s_msg);
+    } else {
+        send_text(in.chat_id, "✅ Район не вибрано, стежу за всією областю");
+    }
+}
+
 // Виконати натиснуте; доступ уже перевірено
 static void run_button(const Incoming &in)
 {
@@ -1733,6 +1822,9 @@ static void run_button(const Incoming &in)
         return;
     case 'g':
         set_region(in, si, v);
+        return;
+    case 'a':
+        set_district(in, si, v);
         return;
     case 'p':
         start_pause(in, v);
@@ -1762,6 +1854,7 @@ static void run_button(const Incoming &in)
         break;
     }
     // Кнопки під /status: m:…
+    const bool oblast = !strcmp(si.region, "kyiv-region");
     switch (*v) {
     case 'q':
         ack(in);
@@ -1803,6 +1896,15 @@ static void run_button(const Incoming &in)
         ack(in);
         send_text(in.chat_id, "Перезавантажити плату?", confirm_keyboard("b:y", "b:n"));
         return;
+    case 'a':
+        if (!oblast) {   // старе повідомлення, а регіон уже інший
+            note(in, "Райони є лише в Київській області");
+            return;
+        }
+        ack(in);
+        send_text(in.chat_id, "Виберіть свій район. Стежитиму за оголошеннями ДТЕК про відключення саме в ньому:",
+                  district_keyboard(schedule_district()));
+        return;
     case 't':
         start_cf_test(in);
         return;
@@ -1820,6 +1922,11 @@ static void run_button(const Incoming &in)
 
 static void handle_report(const Incoming &in)
 {
+    if (!strcmp(in.arg, kReportMenuBtn)) {
+        ack(in);
+        send_text(in.chat_id, "📊 Який звіт показати?", report_menu_keyboard());
+        return;
+    }
     if (in.in_group) {   // натискають усі одразу — вистачить одного звіту на групу
         static int64_t s_last_ms = -static_cast<int64_t>(cfg::kTgQuestionGapMs);
         if (mono_ms() - s_last_ms < static_cast<int64_t>(cfg::kTgQuestionGapMs)) {
@@ -1829,13 +1936,15 @@ static void handle_report(const Incoming &in)
         s_last_ms = mono_ms();
     }
     ack(in);
-    power_log_report(s_msg, sizeof(s_msg));
+    const char k = in.arg[3] ? in.arg[4] : '\0';   // rep:d, rep:w, rep:m
+    power_log_report(k == 'd' ? LogReport::Daily : k == 'w' ? LogReport::Weekly : k == 'm' ? LogReport::Monthly : LogReport::Today,
+                     s_msg, sizeof(s_msg));
     send_text(in.chat_id, s_msg);
 }
 
 static void handle_button(const Incoming &in)
 {
-    if (!strcmp(in.arg, kReportBtn)) {
+    if (!strncmp(in.arg, kReportBtn, 3)) {
         handle_report(in);
         return;
     }
@@ -1843,7 +1952,7 @@ static void handle_button(const Incoming &in)
         answer_callback(in.cb_id, "Відкрийте /status в особистому чаті зі мною", true);
         return;
     }
-    static const char *const kKnown = "mqrgpbc";
+    static const char *const kKnown = "mqrgapbc";
     if (!strchr(kKnown, in.arg[0]) || in.arg[1] != ':') {
         note(in, "Відкрийте /status");
         return;
@@ -1890,7 +1999,9 @@ static void handle_status(const Incoming &in)
         return;
     }
     build_status_reply();
-    send_text(in.chat_id, s_msg, status_keyboard());
+    SchedInfo si;
+    schedule_get_info(&si);
+    send_text(in.chat_id, s_msg, status_keyboard(!strcmp(si.region, "kyiv-region")));
 }
 
 static void handle_pin(const Incoming &in)

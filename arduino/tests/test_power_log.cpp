@@ -8,10 +8,10 @@ static int64_t d29(int h, int m) { return at(2026, 12, 29, h, m); }
 static void add(LogState s, int64_t ts) { plog_add(g, s, ts); }
 static void outage(int64_t from, int64_t to) { add(LogState::Off, from); add(LogState::On, to); }
 
-static std::string report(int64_t now)
+static std::string report(int64_t now, LogReport kind = LogReport::Today)
 {
     char buf[2048];
-    plog_report(g, now, buf, sizeof(buf));
+    plog_report(g, now, kind, buf, sizeof(buf));
     std::string s = buf;
     for (const char *tag : {"<b>", "</b>"}) {
         for (size_t p; (p = s.find(tag)) != std::string::npos;) {
@@ -25,8 +25,7 @@ static std::string report(int64_t now)
 static std::string today(int64_t now)
 {
     const std::string s = report(now);
-    const size_t a = s.find('\n', s.find("Сьогодні")) + 1;
-    return s.substr(a, s.find("\n\n", a) - a);
+    return s.substr(s.find("\n\n") + 2);
 }
 
 static std::string dump()
@@ -73,9 +72,13 @@ int main()
     kyiv_tz();
     sample();
     check_eq("зразок", report(d29(18, 33)),
-             "📊 Звіт\n\nСьогодні\n🟢 Було 4 год (22 %)\n🔴 Не було 14 год 33 хв (78 %)\nВимикали 2 рази\n\n"
-             "7 днів\n🟢 Було 107 год (64 %)\n🔴 Не було 61 год (36 %)\nВимикали 8 разів, найдовше — 14 год (23.12)\n\n"
-             "Грудень, дані з 19.12\n🟢 Було 175 год (68 %)\n🔴 Не було 84 год (32 %)\nВимикали 11 разів, найдовше — 14 год (23.12)");
+             "📊 Звіт відключень за сьогодні\n\n🟢 Було 4 год (22 %)\n🔴 Не було 14 год 33 хв (78 %)\nВимикали 2 рази");
+    check_eq("щоденний", report(d29(18, 33), LogReport::Daily),
+             "📊 Щоденний звіт\nСьогодні, 29.12\n\n🟢 Було 4 год (22 %)\n🔴 Не було 14 год 33 хв (78 %)\nВимикали 2 рази");
+    check_eq("тижневий", report(d29(18, 33), LogReport::Weekly),
+             "📊 Тижневий звіт\n7 днів: 22.12–29.12\n\n🟢 Було 107 год (64 %)\n🔴 Не було 61 год (36 %)\nВимикали 8 разів, найдовше — 14 год (23.12)");
+    check_eq("місячний", report(d29(18, 33), LogReport::Monthly),
+             "📊 Місячний звіт\nГрудень, дані з 19.12\n\n🟢 Було 175 год (68 %)\n🔴 Не було 84 год (32 %)\nВимикали 11 разів, найдовше — 14 год (23.12)");
     check("сьогодні 2", plog_count(g, plog_day_start(d29(18, 33)), d29(18, 33)) == 2);
     check("місяць 11", plog_count(g, plog_month_start(d29(18, 33)), d29(18, 33)) == 11);
     check("попереднє 02:30", plog_last_outage(g, false) == d29(2, 30));
@@ -103,9 +106,10 @@ int main()
     g.n = 0; add(LogState::On, d28); add(LogState::NoData, d29(10, 20)); add(LogState::On, d29(11, 0));
     check_eq("пауза", today(d29(18, 0)), "🟢 Було 17 год 20 хв (100 %)\n⚪ Немає даних 40 хв\nНе вимикали");
     g.n = 0;
-    check_eq("порожній", report(d29(18, 0)), "📊 Звіт\n\nДаних ще немає");
+    check_eq("порожній", report(d29(18, 0)), "📊 Звіт відключень за сьогодні\n\nДаних ще немає");
     add(LogState::On, d29(12, 0));
-    check("дані з 12:00", report(d29(18, 0)).find("Сьогодні, дані з 12:00\n🟢 Було 6 год (100 %)\nНе вимикали\n\n7 днів, дані з 29.12") != std::string::npos);
+    check("дані з 12:00", report(d29(18, 0)) == "📊 Звіт відключень за сьогодні\nДані з 12:00\n\n🟢 Було 6 год (100 %)\nНе вимикали" &&
+          report(d29(18, 0), LogReport::Weekly).find("7 днів: 22.12–29.12, дані з 29.12\n\n🟢 Було 6 год") != std::string::npos);
 
     // Запуск плати: що дописати
     const int64_t noon = d29(12, 0);

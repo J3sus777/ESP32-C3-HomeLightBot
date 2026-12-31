@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "power_log.h"
+
 struct PowerState;
 
 bool power_monitor_init();          // АЦП + початковий стабільний стан (до старту Wi-Fi)
@@ -22,7 +24,7 @@ struct PowerLogInfo {
     int64_t last_outage_ts;   // початок останнього відключення; світла немає — попереднього. 0 — немає в журналі
 };
 void power_log_info(PowerLogInfo *out);
-void power_log_report(char *buf, size_t size);   // текст кнопки «Звіт»
+void power_log_report(LogReport kind, char *buf, size_t size);   // текст кнопок «Звіт»
 
 void log_heap(const char *where);
 

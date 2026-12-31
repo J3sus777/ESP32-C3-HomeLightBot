@@ -484,7 +484,9 @@ static void push_update(const std::string &body)
     SimUpd &u = W->upd[W->upd_n++];
     u.id = W->upd_id++;
     u.t = W->now_us / 1000000;
-    snprintf(u.json, sizeof(u.json), "{\"update_id\":%lld,%s}", static_cast<long long>(u.id), body.c_str());
+    if (snprintf(u.json, sizeof(u.json), "{\"update_id\":%lld,%s}", static_cast<long long>(u.id), body.c_str()) >=
+        static_cast<int>(sizeof(u.json))) abort();
+    if (strlen(u.json) > W->max_upd) W->max_upd = strlen(u.json);
 }
 
 static std::string message(const char *chat, const char *from, const char *text)
@@ -497,8 +499,56 @@ static std::string message(const char *chat, const char *from, const char *text)
 
 void sim_say(const char *chat, const char *text) { push_update(message(chat, strcmp(chat, kOwner) ? "777" : kOwner, text)); }
 
+// Telegram віддає все, що не ASCII, як \uXXXX: літера кирилиці займає 6 байтів, емодзі — 12
+static std::string ascii_json(const char *s)
+{
+    std::string r;
+    char b[16];
+    for (const auto *p = reinterpret_cast<const unsigned char *>(s); *p;) {
+        if (*p < 0x80) {
+            r += static_cast<char>(*p++);
+            continue;
+        }
+        const int n = *p >= 0xF0 ? 4 : *p >= 0xE0 ? 3 : 2;
+        unsigned c = *p & (0xFF >> (n + 1));
+        for (int i = 1; i < n; i++) c = c << 6 | (p[i] & 0x3F);
+        p += n;
+        if (c >= 0x10000) {
+            snprintf(b, sizeof(b), "\\u%04x\\u%04x", 0xD800 + ((c - 0x10000) >> 10), 0xDC00 + ((c - 0x10000) & 0x3FF));
+        } else {
+            snprintf(b, sizeof(b), "\\u%04x", c);
+        }
+        r += b;
+    }
+    return r;
+}
+
+// Разом із натисканням Telegram надсилає все повідомлення з кнопками: текст, форматування, клавіатуру
 void sim_press(const char *chat, const char *data)
 {
-    push_update("\"callback_query\":{\"id\":\"cb" + std::to_string(W->upd_id) + "\",\"from\":{\"id\":" +
-                (strcmp(chat, kOwner) ? "777" : kOwner) + "}," + message(chat, "123456", "x") + ",\"data\":\"" + data + "\"}");
+    std::string body = "\"text\":\"x\"";
+    for (size_t i = W->out_n; i-- > 0;) {
+        const SimOut &o = W->out[i];
+        if (strcmp(o.chat, chat) || !strstr(o.body, (std::string("\"callback_data\":\"") + data + "\"").c_str())) continue;
+        cJSON *r = cJSON_Parse(o.body);
+        char *t = cJSON_PrintUnformatted(cJSON_GetObjectItem(r, "text"));
+        char *k = cJSON_PrintUnformatted(cJSON_GetObjectItem(r, "reply_markup"));
+        body = "\"text\":" + ascii_json(t) + ",\"entities\":[";
+        for (const char *p = o.text; (p = strstr(p, "<b>")) != nullptr; p += 3) {
+            body += std::string(body.back() == '[' ? "" : ",") + "{\"offset\":100,\"length\":10,\"type\":\"bold\"}";
+        }
+        body += "],\"reply_markup\":" + ascii_json(k);
+        free(t);
+        free(k);
+        cJSON_Delete(r);
+        break;
+    }
+    const char *who = strcmp(chat, kOwner) ? "777" : kOwner;
+    char head[900];
+    snprintf(head, sizeof(head), "\"callback_query\":{\"id\":\"cb%lld\",\"from\":{\"id\":%s,\"is_bot\":false,\"first_name\":\"\\u041e\\u043b\\u0435\\u043a\\u0441\\u0430\\u043d\\u0434\\u0440\\u0430\",\"last_name\":\"\\u041a\\u043e\\u0432\\u0430\\u043b\\u0435\\u043d\\u043a\\u043e\","
+             "\"username\":\"some_user_name\",\"language_code\":\"uk\"},\"message\":{\"message_id\":%lld,\"from\":{\"id\":123456,"
+             "\"is_bot\":true,\"first_name\":\"Home Light Bot\",\"username\":\"HlbBot\"},\"chat\":{\"id\":%s,\"first_name\":\"\\u041e\\u043b\\u0435\\u043a\\u0441\\u0430\\u043d\\u0434\\u0440\\u0430\",\"last_name\":\"\\u041a\\u043e\\u0432\\u0430\\u043b\\u0435\\u043d\\u043a\\u043e\","
+             "\"username\":\"some_user_name\",\"type\":\"private\"},\"date\":%lld,", static_cast<long long>(W->upd_id), who,
+             static_cast<long long>(W->upd_id), chat, static_cast<long long>(W->now_us / 1000000));
+    push_update(head + body + "},\"chat_instance\":\"-1234567890123456789\",\"data\":\"" + data + "\"}");
 }
