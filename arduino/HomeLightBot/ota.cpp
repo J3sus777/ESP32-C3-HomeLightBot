@@ -5,6 +5,7 @@
 #include <cstring>
 #include <ctime>
 
+#include "esp_image_format.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_system.h"
@@ -41,6 +42,8 @@ static char s_staged[kOtaVerLen];
 static char s_from[kOtaVerLen];
 static char s_to[kOtaVerLen];
 static int64_t s_sched_ts = 0;
+static uint32_t s_flash_used = 0;   // рахуємо один раз після запуску
+static uint32_t s_flash_total = 0;
 static std::atomic<bool> s_busy{false};
 static std::atomic<bool> s_apply_req{false};
 static bool s_verify = false;       // нова прошивка ще не підтверджена (відкат можливий)
@@ -160,7 +163,7 @@ static void post(TgEventType type, bool flag_a, bool flag_b)
     ev.off_mono_us = -1;
     ev.sched_flags = flag_a ? 1 : 0;   // OtaDone: 1 — успішно
     ev.sched_possible = flag_b;        // OtaDone: зняти паузу, поставлену оновленням
-    // Бот уже стояв на паузі (/pause) — хід оновлення бачить лише власник
+    // Бот уже стояв на паузі — хід оновлення бачить лише власник
     ev.owner_only = type == TgEventType::OtaDone ? !flag_b : telegram_paused();
     {
         Lock l;
@@ -189,6 +192,12 @@ void ota_init()
     }
     const esp_partition_t *run = esp_ota_get_running_partition();
     add_hash(run, s_running, sizeof(s_running));
+    if (run) {
+        const esp_partition_pos_t pos = {run->address, run->size};
+        static esp_image_metadata_t meta;   // не на стеку
+        s_flash_total = run->size;
+        s_flash_used = esp_image_get_metadata(&pos, &meta) == ESP_OK ? meta.image_len : 0;
+    }
     esp_ota_img_states_t st;
     s_verify = run && esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY;
     ESP_LOGI(TAG, "Прошивка %s, розділ %s%s", s_running, run ? run->label : "?",
@@ -256,6 +265,12 @@ static void verify_poll()
         storage_erase(kKeyPause);
         post(TgEventType::OtaDone, true, s_verify_paused);
     }
+}
+
+void ota_flash_usage(uint32_t *used, uint32_t *total)
+{
+    *used = s_flash_used;
+    *total = s_flash_total;
 }
 
 void ota_get_info(OtaInfo *out)

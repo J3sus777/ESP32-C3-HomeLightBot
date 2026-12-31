@@ -79,12 +79,13 @@ constexpr size_t kPwMaxLen = 64;
 constexpr int kMaxLoginFails = 3;                    // невірних паролів до блокування і сповіщення
 constexpr uint32_t kLoginLockSec = 5 * 60;
 constexpr uint32_t kLoginAlertRepeatSec = 15 * 60;   // сповіщення про спроби входу — не частіше
-// PIN-код для /queue і /reboot у Telegram
+// PIN-код для /status у Telegram
 constexpr size_t kTgPinMinLen = 4;
 constexpr size_t kTgPinMaxLen = 8;
 constexpr uint32_t kTgPinTtlSec = 120;          // скільки чекати на введення PIN
+constexpr int64_t kTgAccessSec = 10 * 60;       // після правильного PIN-коду кнопки працюють без нового
 constexpr int kTgPinMaxFails = 3;               // невірних спроб до блокування
-constexpr uint32_t kTgPinLockSec = 30 * 60;     // блокування адмін-команд після kTgPinMaxFails
+constexpr uint32_t kTgPinLockSec = 30 * 60;     // блокування /status і його кнопок після kTgPinMaxFails
 // Захист від спаму: забагато команд за хвилину — блокування на 30 хв
 constexpr int kTgSpamLimit = 10;
 constexpr uint32_t kTgSpamWindowSec = 60;

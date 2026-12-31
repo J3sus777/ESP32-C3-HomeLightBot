@@ -68,7 +68,7 @@ void telegram_request_check();
 TgTestResult telegram_check_result(char *text, size_t size);
 void telegram_notify_settings_changed();
 
-// Пауза (/pause): сповіщення не надсилаються. 0 — немає паузи, INT64_MAX — до /resume
+// Пауза: сповіщення не надсилаються. 0 — немає паузи, INT64_MAX — поки власник не зніме
 int64_t telegram_pause_until();
 bool telegram_paused();   // пауза діє зараз
 bool telegram_stats_frozen();   // пауза власника (планові роботи): відключення не рахуємо; оновлення — рахуємо

@@ -32,5 +32,8 @@ esp_err_t ota_cancel_scheduled();
 esp_err_t ota_apply_now();   // застосувати вже завантажену (заплановану) прошивку
 void ota_poll();             // із задачі sched: настав запланований час / запит на застосування
 
+// Розмір прошивки, що працює, і її розділу, байт (0 — невідомо)
+void ota_flash_usage(uint32_t *used, uint32_t *total);
+
 // Для текстів сповіщень
 void ota_versions(char *from, char *to, size_t size);   // з якої на яку версію
