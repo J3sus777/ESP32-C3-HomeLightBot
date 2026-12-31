@@ -1479,9 +1479,9 @@ static void build_status_reply()
     schedule_get_info(&si);
     append(s_msg, sizeof(s_msg), "📟 <b>Стан системи</b>\n📍 Регіон: %s",
            si.region[0] ? schedule_region_name(si.region) : "не вибрано");
-    const int district = schedule_district();
-    if (district && !strcmp(si.region, "kyiv-region")) {   // райони є лише в області
-        append(s_msg, sizeof(s_msg), "\n🏘 Район: %s", dtek_district_name(district));
+    if (!strcmp(si.region, "kyiv-region")) {   // райони є лише в області
+        const int district = schedule_district();
+        append(s_msg, sizeof(s_msg), "\n🏘 Район: %s", district ? dtek_district_name(district) : "не вибрано (вся область)");
     }
     PowerState st;
     state_get_power(&st);
