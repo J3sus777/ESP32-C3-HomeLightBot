@@ -57,6 +57,8 @@ input:focus,select:focus{border-color:#5ea8ff;background:#141b24;box-shadow:0 0 
 .dlg.hidden{display:none}
 .dlgbox{background:#1a212b;border:1px solid #2f3a47;border-radius:12px;padding:20px;max-width:420px;width:100%;box-sizing:border-box;white-space:pre-line;font-size:15px;line-height:1.5}
 .dlgbtns{display:flex;gap:10px;margin-top:18px}.dlgbtns .btn{margin-top:0}
+.inf{width:20px;height:20px;margin-left:8px;padding:0;border:1.5px solid #5ea8ff;border-radius:50%;background:none;color:#5ea8ff;font:italic 700 13px/1 Georgia,serif;cursor:pointer;vertical-align:middle}
+.inf:hover,.inf[aria-expanded=true]{background:#5ea8ff;color:#0f141a}
 .scaninfo{font-size:12px;color:#6b7684;margin-bottom:12px;min-height:15px}
 </style>
 </head>
@@ -85,27 +87,27 @@ input:focus,select:focus{border-color:#5ea8ff;background:#141b24;box-shadow:0 0 
 <div class="row"><span>Кількість відключень</span><span id="outages"></span></div>
 <div class="row"><span>Останнє відключення</span><span id="last"></span></div>
 <div class="row"><span>Поточний час</span><span id="time"></span></div>
-<div class="row"><span>Зараз час</span><span id="dst"></span></div>
-<div class="row" id="dstnrow"><span id="dstnl">Наступний перехід на літній час</span><span id="dstn"></span></div>
+<div class="row" id="dstnrow"><span id="dstnl">Перехід на літній час</span><span id="dstn"></span></div>
 <button class="btn sec" id="clear">Очистити статистику</button>
 <div class="msg" id="stm"></div>
 </div>
 <div class="card">
-<h3>Пристрій</h3>
+<h3>Пристрій<button type="button" class="inf" data-i="i_dev" aria-label="Пояснення" aria-expanded="false">i</button></h3>
 <div class="row"><span>Wi-Fi</span><span id="wifi"></span></div>
 <div class="row"><span>IP</span><span id="ip"></span></div>
 <div class="row"><span>MAC</span><span id="mac"></span></div>
 <div class="row"><span>NTP-сервер</span><span id="ntp"></span></div>
 <div class="row"><span>Синхронізація з Telegram</span><span id="tgst"></span></div>
 <div class="row"><span>Синхронізація з Cloudflare</span><span id="pingst"></span></div>
-<div class="row"><span>Пам'ять</span><span id="heap"></span></div>
-<div class="row"><span>Найбільший суцільний вільний блок пам'яті</span><span id="heapblk"></span></div>
-<div class="row"><span>Вільна пам'ять при макс. навантаженні</span><span id="heapmin"></span></div>
+<div class="row"><span>Дзеркало ДТЕК</span><span id="mirst">—</span></div>
+<div class="row"><span>Канал ДТЕК</span><span id="chst">—</span></div>
+<div class="row"><span>RAM</span><span id="heap"></span></div>
+<div class="row"><span>Flash</span><span id="flash"></span></div>
 <div class="row"><span>Працює</span><span id="uptime"></span></div>
 <div class="row"><span>Прошивка</span><span id="fw"></span></div>
 <button class="btn sec" id="restart">Перезавантажити</button>
 <div class="msg" id="svm"></div>
-<p class="muted">Кнопка BOOT (дія після відпускання): 1–4 с — увімкнути точку доступу для налаштування;
+<p class="muted hidden" id="i_dev">Кнопка BOOT (дія після відпускання): 1–4 с — увімкнути точку доступу для налаштування;
 5–9 с — скинути Telegram і пароль; 10 с — забути мережу Wi-Fi.</p>
 </div>
 </section>
@@ -118,17 +120,18 @@ input:focus,select:focus{border-color:#5ea8ff;background:#141b24;box-shadow:0 0 
 <label>Токен бота</label>
 <input type="password" name="token" id="token" autocomplete="off" placeholder="порожньо — не змінювати">
 <label>Власник (Chat ID)</label>
-<input type="text" name="chat_id" id="chat_id" inputmode="numeric" required>
-<label>Група (Group ID, необов'язково)</label>
-<input type="text" name="group_id" id="group_id" inputmode="numeric" placeholder="-100…">
+<input type="text" name="chat_id" id="chat_id" inputmode="numeric" autocomplete="off" required>
+<label>Група (Group ID)</label>
+<input type="text" name="group_id" id="group_id" inputmode="numeric" autocomplete="off">
 <input type="submit" class="btn" value="ЗБЕРЕГТИ">
 </form>
 <button class="btn sec" id="tgchk">Перевірити зв'язок зараз</button>
+<button class="btn sec hidden" id="tggoff">Прибрати групу</button>
 <button class="btn sec" id="test">Надіслати тестове повідомлення</button>
 <div class="msg" id="tgm"></div>
 </div>
 <div class="card">
-<h3>Налаштування Cloudflare</h3>
+<h3>Налаштування Cloudflare<button type="button" class="inf" data-i="i_cf" aria-label="Пояснення" aria-expanded="false">i</button></h3>
 <form id="pgf">
 <label>Адреса Worker'а</label>
 <input type="url" name="url" id="purl" maxlength="120" autocomplete="off" placeholder="https://назва.піддомен.workers.dev">
@@ -142,13 +145,13 @@ input:focus,select:focus{border-color:#5ea8ff;background:#141b24;box-shadow:0 0 
 <button class="btn sec" id="ptest">Перевірити зв'язок зараз</button>
 <button class="btn sec" id="poff">Вимкнути синхронізацію з Cloudflare</button>
 <div class="msg" id="pgm"></div>
-<p class="muted">Плата пінгує Worker із заданою періодичністю (від 120 сек. = 2 хв до 300 сек. = 5 хв;
+<p class="muted hidden" id="i_cf">Плата пінгує Worker із заданою періодичністю (від 120 сек. = 2 хв до 300 сек. = 5 хв;
 частіше — перевищить безкоштовний ліміт Cloudflare). Якщо пінгу немає 15 хв (немає світла,
 інтернету чи плата зависла), Worker сам надішле сповіщення в Telegram окремим ботом. Як налаштувати
 Worker — cloudflare_algoritm.md у проєкті. Порожнє поле ключа — не змінювати.</p>
 </div>
 <div class="card">
-<h3>Графік відключень ДТЕК</h3>
+<h3>Графік відключень ДТЕК<button type="button" class="inf" data-i="i_dtek" aria-label="Пояснення" aria-expanded="false">i</button></h3>
 <div class="warnbox hidden" id="emerg"></div>
 <div class="row"><span>Розташування</span><span id="sreg">—</span></div>
 <label for="sregsel">Місце розташування</label>
@@ -156,10 +159,10 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 <button class="btn sec" id="sregbtn">Змінити розташування</button>
 <div id="sdwrap" class="hidden">
 <div class="row"><span>Район</span><span id="sdist">—</span></div>
-<label for="sdsel">Район області</label>
+<label for="sdsel">Район області<button type="button" class="inf" data-i="i_dist" aria-label="Пояснення" aria-expanded="false">i</button></label>
 <select id="sdsel"><option value="0">Не вибрано (вся область)</option><option value="1">Білоцерківський</option><option value="2">Бориспільський</option><option value="3">Броварський</option><option value="4">Бучанський</option><option value="5">Вишгородський</option><option value="6">Обухівський</option><option value="7">Фастівський</option></select>
 <button class="btn sec" id="sdbtn">Змінити район</button>
-<p class="muted">ДТЕК часто вводить екстрені відключення лише в частині районів. З вибраним районом бот сповіщає про
+<p class="muted hidden" id="i_dist">ДТЕК часто вводить екстрені відключення лише в частині районів. З вибраним районом бот сповіщає про
 пости каналу ДТЕК, що стосуються його або всієї області.</p>
 </div>
 <div id="sgwrap">
@@ -176,7 +179,7 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 <button class="btn sec" id="soff">Вимкнути синхронізацію</button>
 </div>
 <div class="msg" id="sgm"></div>
-<p class="muted">Свою чергу можна дізнатися на сайті ДТЕК за адресою (у Києві — черги 1.1…60.1, в області — 1.1…6.2).
+<p class="muted hidden" id="i_dtek">Свою чергу можна дізнатися на сайті ДТЕК за адресою (у Києві — черги 1.1…60.1, в області — 1.1…6.2).
 Графік береться з відкритого дзеркала outage-data-ua і оновлюється кожні 30 хв. Після зміни черги чи розташування
 старий графік видаляється, новий завантажується одразу. Синхронізація необов'язкова: без неї плата так само
 повідомляє про зникнення й появу світла, лише без оцінок «за графіком», попереджень і графіка в повідомленнях.</p>
@@ -185,7 +188,7 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 
 <section id="wf" class="hidden">
 <div class="card">
-<h3>Мережа Wi-Fi</h3>
+<h3>Мережа Wi-Fi<button type="button" class="inf" data-i="i_wf" aria-label="Пояснення" aria-expanded="false">i</button></h3>
 <div class="row"><span>Збережена мережа</span><span id="wssid">—</span></div>
 <div class="row"><span>Стан</span><span id="wstate">—</span></div>
 <div class="nethead"><label>Доступні мережі</label><button type="button" class="mini" id="scan">🔄 Оновити</button></div>
@@ -199,11 +202,11 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 <input type="submit" class="btn" value="ЗБЕРЕГТИ І ПІДКЛЮЧИТИСЯ">
 </form>
 <div class="msg" id="wfm"></div>
-<p class="muted">Після збереження пристрій перезавантажиться і підключиться до нової мережі. Якщо пароль
+<p class="muted hidden" id="i_wf">Після збереження пристрій перезавантажиться і підключиться до нової мережі. Якщо пароль
 неправильний, через 3 хв знову ввімкнеться точка доступу.</p>
 </div>
 <div class="card">
-<h3>Точка доступу для налаштування</h3>
+<h3>Точка доступу для налаштування<button type="button" class="inf" data-i="i_ap" aria-label="Пояснення" aria-expanded="false">i</button></h3>
 <div class="row"><span>Стан</span><span id="apst">—</span></div>
 <div class="row"><span>Мережа</span><span id="apssid">—</span></div>
 <div class="row"><span>Пароль</span><span><span id="appass">••••••••</span> <a href="#" id="apshow">показати</a></span></div>
@@ -214,7 +217,7 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 <input type="submit" class="btn sec" value="ЗМІНИТИ ПАРОЛЬ ТОЧКИ ДОСТУПУ">
 </form>
 <div class="msg" id="apm"></div>
-<p class="muted">Точка доступу захищена паролем і вимикається сама через <span id="apmin">10</span> хв
+<p class="muted hidden" id="i_ap">Точка доступу захищена паролем і вимикається сама через <span id="apmin">10</span> хв
 (поки до неї хтось під'єднаний — не раніше, ніж він від'єднається, але не довше 30 хв).
 Увімкнути її можна тут, кнопкою BOOT (1–4 с) або командою ap у Serial Monitor. Адреса сторінки в ній — http://192.168.4.1</p>
 </div>
@@ -222,7 +225,7 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 
 <section id="sec" class="hidden">
 <div class="card">
-<h3 id="pwh">Зміна пароля</h3>
+<h3><span id="pwh">Зміна пароля</span><button type="button" class="inf" data-i="pwrsth" aria-label="Пояснення" aria-expanded="false">i</button></h3>
 <form id="pwf">
 <div id="curwrap">
 <label>Поточний пароль</label>
@@ -236,11 +239,11 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 </form>
 <button class="btn sec" id="pwrst">Скинути пароль</button>
 <div class="msg" id="pwm"></div>
-<p class="muted" id="pwrsth">Для скидання введіть поточний пароль у поле «Поточний пароль». Забули пароль —
+<p class="muted hidden" id="pwrsth">Для скидання введіть поточний пароль у поле «Поточний пароль». Забули пароль —
 команда <code>pw_reset</code> у Serial Monitor (через USB).</p>
 </div>
 <div class="card">
-<h3>PIN-код для Telegram</h3>
+<h3>PIN-код для Telegram<button type="button" class="inf" data-i="i_pin" aria-label="Пояснення" aria-expanded="false">i</button></h3>
 <div class="row"><span>Стан</span><span id="pinst">—</span></div>
 <form id="pinf">
 <label>Новий PIN-код (4–8 цифр)</label>
@@ -249,7 +252,7 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 </form>
 <button class="btn sec hidden" id="pinrst">Скинути PIN-код</button>
 <div class="msg" id="pinm"></div>
-<p class="muted">PIN-код потрібен власнику для /status у Telegram: стан плати й кнопки, щоб змінити чергу чи регіон,
+<p class="muted hidden" id="i_pin">PIN-код потрібен власнику для /status у Telegram: стан плати й кнопки, щоб змінити чергу чи регіон,
 поставити паузу або перезавантажити плату. Він окремий від пароля веб-інтерфейсу. Без PIN-коду кнопок не буде.</p>
 </div>
 <div class="card" id="logoutc"><button class="btn sec" id="logout">Вийти</button></div>
@@ -271,7 +274,7 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 <div id="opw" class="warnbox hidden">Оновлення прошивки працює лише із заданим паролем веб-інтерфейсу — інакше
 залити прошивку міг би будь-хто у вашій мережі. Задайте пароль у вкладці «Безпека».</div>
 <div class="card" id="oupc">
-<h3>Завантажити нову прошивку</h3>
+<h3>Завантажити нову прошивку<button type="button" class="inf" data-i="i_upd" aria-label="Пояснення" aria-expanded="false">i</button></h3>
 <form id="of">
 <label>Файл прошивки (.bin)</label>
 <input type="file" id="ofile" accept=".bin" required>
@@ -282,7 +285,7 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 </form>
 <progress id="oprog" class="hidden" max="100" value="0" style="width:100%;margin-top:10px"></progress>
 <div class="msg" id="om"></div>
-<p class="muted">Перед оновленням бот ставиться на паузу й надсилає сповіщення власнику та в групу, після
+<p class="muted hidden" id="i_upd">Перед оновленням бот ставиться на паузу й надсилає сповіщення власнику та в групу, після
 перезапуску — повідомляє, що оновлення пройшло успішно, і знімає паузу. Файл — <code>HomeLightBot.ino.bin</code>
 з теки збірки Arduino IDE (Скетч → Експортувати скомпільований бінарний файл). Якщо нова прошивка не запуститься,
 плата повернеться до попередньої.</p>
@@ -297,6 +300,9 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 <script>
 const $=id=>document.getElementById(id);
 const set=(id,t)=>{$(id).textContent=t;};
+// Пояснення — за кружечком «i»
+document.querySelectorAll('.inf').forEach(b=>{const p=$(b.dataset.i);b.parentNode.after(p);
+ b.onclick=e=>{e.preventDefault();b.setAttribute('aria-expanded',!p.classList.toggle('hidden'));};});
 function msg(id,t,ok){const e=$(id);e.textContent=t;e.className='msg '+(ok?'ok':'bad');}
 // Власне вікно підтвердження: вбудований браузер входу в мережу (captive portal) на телефонах
 // не показує confirm()/alert() — кнопки «тихо» нічого не робили б
@@ -340,6 +346,8 @@ async function loadSched(){
   set('sdist',$('sdsel').options[g.district].text);set('schan',g.chan||'ще не прочитано');
   const st={loading:'завантажується…',error:'помилка: '+g.err,nogroup:'—'}[g.state];
   set('stoday',g.today||st||'немає даних');set('stom',g.tomorrow||st||'немає даних');
+  set('mirst',!g.group?'не налаштовано':g.state==='ok'?'синхронізовано':st);
+  set('chst',!g.group?'не налаштовано':!g.chan?'ще не прочитано':g.chan.startsWith('помилка')?g.chan:'синхронізовано');
   const en=['','аварійні','екстрені','аварійні та екстрені'][g.emerg&3];
   set('emerg',en?('🚨 ДТЕК оголосив '+en+' відключення — графік зараз може не діяти'):'');$('emerg').classList.toggle('hidden',!en);
   set('ssrc',g.src||'—');set('sfetch',g.fetched?(g.fetched+(g.state==='error'?' (останнє оновлення не вдалося)':'')):(st||'—'));
@@ -376,7 +384,7 @@ function applyPw(p){
  $('curwrap').classList.toggle('hidden',!p);$('cur').required=p;
  set('pwh',p?'Зміна пароля':'Задати пароль');$('pwbtn').value=p?'ЗМІНИТИ ПАРОЛЬ':'ЗАДАТИ ПАРОЛЬ';
  $('logoutc').classList.toggle('hidden',!p);
- $('pwrst').classList.toggle('hidden',!p);$('pwrsth').classList.toggle('hidden',!p);
+ $('pwrst').classList.toggle('hidden',!p);$('pwh').nextSibling.classList.toggle('hidden',!p);if(!p)$('pwrsth').classList.add('hidden');
 }
 $('nopwlink').onclick=e=>{e.preventDefault();document.querySelector('nav button[data-t="sec"]').click();};
 async function refresh(){
@@ -396,12 +404,12 @@ async function refresh(){
    a.onclick=e=>{e.preventDefault();document.querySelector('nav button[data-t="wf"]').click();};ab.appendChild(a);}
   set('tgst',s.tg?'налаштовано':'не налаштовано');
   set('pingst',s.ping_on?'налаштовано':'не налаштовано');
-  const kb=b=>Math.floor(b/1024)+' КБ',used=s.heap_total-s.heap;
-  set('heap','зайнято '+kb(used)+' з '+kb(s.heap_total)+' ('+Math.floor(used*100/s.heap_total)+'%)');
-  set('heapblk',kb(s.heap_blk));set('heapmin',kb(s.heap_min));set('uptime',s.uptime);set('ntp',s.ntp);
-  set('dst',s.dst===1?'літній':s.dst===0?'зимовий':'невідомо (час не синхронізовано)');
+  const kb=b=>Math.floor(b/1024),mb=b=>(b/1048576).toFixed(1).replace('.',','),used=kb(s.heap_total-s.heap),tot=kb(s.heap_total);
+  set('heap','зайнято '+used+' з '+tot+' КБ ('+Math.round(used*100/tot)+' %)');
+  set('flash',s.fl_total?'прошивка займає '+mb(s.fl_used)+' з '+mb(s.fl_total)+' МБ ('+Math.round(s.fl_used*100/s.fl_total)+' %)':'—');
+  set('uptime',s.uptime);set('ntp',s.ntp);
   $('dstnrow').classList.toggle('hidden',!s.dst_next);
-  set('dstnl','Наступний перехід на '+(s.dst_to_summer?'літній':'зимовий')+' час');set('dstn',s.dst_next||'—');set('fw',s.fw);
+  set('dstnl','Перехід на '+(s.dst_to_summer?'літній':'зимовий')+' час');set('dstn',s.dst_next||'—');set('fw',s.fw);
   $('tgwarn').classList.toggle('hidden',s.tg);
   if(s.pw!==hasPw)applyPw(s.pw);
   loadSched();
@@ -412,7 +420,10 @@ async function refresh(){
 async function loadTg(){
  try{const t=await api('/api/telegram');
   $('token').placeholder=t.token_hint?('…'+t.token_hint+' (порожньо — не змінювати)'):'вставте токен від @BotFather';
-  $('chat_id').value=t.chat_id;$('group_id').value=t.group_id;}catch(e){}
+  // Самі номери плата не віддає; порожнє поле — не змінювати
+  $('chat_id').value=$('group_id').value='';$('chat_id').required=!t.chat;
+  $('chat_id').placeholder=t.chat?'Дані задано':'лише цифри';$('group_id').placeholder=t.group?'Дані задано':'-100…';
+  $('tggoff').classList.toggle('hidden',!t.group);}catch(e){}
 }
 async function loadPing(){
  try{const p=await api('/api/ping');
@@ -445,6 +456,9 @@ $('tgf').onsubmit=async e=>{e.preventDefault();
  try{const j=await api('/api/telegram',new FormData(e.target));
   if(j.ok){$('token').value='';msg('tgm','Збережено ✅',true);loadTg();refresh();}else msg('tgm',j.error,false);}catch(x){}
 };
+$('tggoff').onclick=async()=>{if(!await ask('Прибрати групу?\nСповіщення надходитимуть лише власнику.'))return;
+ try{const j=await api('/api/telegram',{group_off:1});
+  msg('tgm',j.ok?'Групу прибрано':j.error,j.ok);loadTg();}catch(x){}};
 // Перевірка зв'язку з Telegram без повідомлень у чат: токен, чат власника, група
 $('tgchk').onclick=async()=>{try{const j=await api('/api/telegram/check',{});
  if(!j.ok){msg('tgm',j.error,false);return;}

@@ -452,11 +452,15 @@ static esp_err_t h_status(httpd_req_t *req)
     ping_status_text(ping, sizeof(ping));
     net_json_escape(ping_esc, sizeof(ping_esc), ping);
 
+    uint32_t fl_used = 0;
+    uint32_t fl_total = 0;
+    ota_flash_usage(&fl_used, &fl_total);
+
     static char json[2048];   // лише HTTP-задача: на її стеку (6 КБ) стільки тримати ризиковано
     snprintf(json, sizeof(json),
              "{\"power\":%s,\"since\":\"%s\",\"outages\":%u,\"last_out\":\"%s\",\"cur_out\":\"%s\","
              "\"time\":\"%s\",\"wifi\":%s,\"ip\":\"%s\",\"mac\":\"%s\",\"rssi\":%d,\"ssid\":\"%s\",\"ap\":%s,\"ap_left\":%u,"
-             "\"heap\":%u,\"heap_min\":%u,\"heap_blk\":%u,\"heap_total\":%u,\"uptime\":\"%s\",\"ntp\":\"%s\",\"dst\":%d,\"dst_next\":\"%s\",\"dst_to_summer\":%s,\"tg\":%s,\"tg_test\":%d,\"ping_on\":%s,\"ping\":\"%s\",\"pw\":%s,\"fw\":\"%s\"}",
+             "\"heap\":%u,\"heap_min\":%u,\"heap_blk\":%u,\"heap_total\":%u,\"uptime\":\"%s\",\"ntp\":\"%s\",\"dst\":%d,\"dst_next\":\"%s\",\"dst_to_summer\":%s,\"tg\":%s,\"tg_test\":%d,\"ping_on\":%s,\"ping\":\"%s\",\"pw\":%s,\"fw\":\"%s\",\"fl_used\":%u,\"fl_total\":%u}",
              st.power_on ? "true" : "false", since, (unsigned)st.stats.outage_cnt, last_out, cur_out, now_s,
              g_have_ip ? "true" : "false", ip, mac, net_get_rssi(), ssid_esc, net_ap_active() ? "true" : "false",
              static_cast<unsigned>(net_ap_left_s()),
@@ -468,7 +472,7 @@ static esp_err_t h_status(httpd_req_t *req)
              state_telegram_configured() ? "true" : "false", static_cast<int>(telegram_test_result()),
              ping_esc[0] && strcmp(ping, "вимкнено") ? "true" : "false", ping_esc,
              auth_has_password() ? "true" : "false",
-             cfg::kFwVersion);
+             cfg::kFwVersion, (unsigned)fl_used, (unsigned)fl_total);
     return send_json(req, "200 OK", json);
 }
 
@@ -482,15 +486,15 @@ static esp_err_t h_tg_get(httpd_req_t *req)
     }
     TelegramSettings tg;
     state_get_telegram(&tg);
-    // Токен не віддаємо — лише останні 4 символи
+    // Токен не віддаємо — лише останні 4 символи; Chat ID і Group ID — лише чи їх задано
     char hint[8] = "";
     size_t tl = strlen(tg.token);
     if (tl >= 4) {
         snprintf(hint, sizeof(hint), "%s", tg.token + tl - 4);
     }
     char json[160];
-    snprintf(json, sizeof(json), "{\"token_hint\":\"%s\",\"chat_id\":\"%s\",\"group_id\":\"%s\"}", hint, tg.chat_id,
-             tg.group_id);
+    snprintf(json, sizeof(json), "{\"token_hint\":\"%s\",\"chat\":%s,\"group\":%s}", hint, tg.chat_id[0] ? "true" : "false",
+             tg.group_id[0] ? "true" : "false");
     return send_json(req, "200 OK", json);
 }
 
@@ -518,6 +522,16 @@ static esp_err_t h_tg_post(httpd_req_t *req)
             return json_err(req, "400 Bad Request", "Невірний формат токена");
         }
         copy_str(next.token, sizeof(next.token), token);
+    }
+    if (!chat[0]) {
+        copy_str(chat, sizeof(chat), cur.chat_id);
+    }
+    char off[4];
+    form_get(body, "group_off", off, sizeof(off));   // кнопка «Прибрати групу»
+    if (off[0]) {
+        group[0] = '\0';
+    } else if (!group[0]) {
+        copy_str(group, sizeof(group), cur.group_id);
     }
     if (!valid_chat_id(chat, false)) {
         return json_err(req, "400 Bad Request", "Chat ID має бути числом");
