@@ -92,7 +92,7 @@ esp_err_t storage_save_ntp_ok(int64_t ts);
 esp_err_t storage_load_sched_ok(int64_t *ts);
 esp_err_t storage_save_sched_ok(int64_t ts);
 // Аварійні / екстрені відключення (біти kSchedEmerg*) — без повторних сповіщень після перезапуску
-// Пауза бота (/pause): до якого Unix-часу; 0 — немає, INT64_MAX — до /resume
+// Пауза бота: до якого Unix-часу; 0 — немає, INT64_MAX — поки власник не зніме
 esp_err_t storage_load_pause(int64_t *until);
 esp_err_t storage_save_pause(int64_t until);
 // Загальні значення за ключем (ключ до 15 символів)

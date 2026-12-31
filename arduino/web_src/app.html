@@ -245,8 +245,8 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 </form>
 <button class="btn sec hidden" id="pinrst">Скинути PIN-код</button>
 <div class="msg" id="pinm"></div>
-<p class="muted">PIN-код потрібен для команд /queue, /region, /pause, /resume і /reboot у Telegram — лише
-власнику. Він окремий від пароля веб-інтерфейсу. Після скидання ці команди не працюють, доки не задасте новий.</p>
+<p class="muted">PIN-код потрібен власнику для /status у Telegram: стан плати й кнопки, щоб змінити чергу чи регіон,
+поставити паузу або перезавантажити плату. Він окремий від пароля веб-інтерфейсу. Без PIN-коду кнопок не буде.</p>
 </div>
 <div class="card" id="logoutc"><button class="btn sec" id="logout">Вийти</button></div>
 </section>
@@ -498,7 +498,7 @@ async function loadPin(){try{const p=await api('/api/tgpin');
 $('pinf').onsubmit=async e=>{e.preventDefault();
  try{const j=await api('/api/tgpin',{pin:$('tgpin').value});$('tgpin').value='';
   if(j.ok){msg('pinm','PIN-код збережено ✅',true);loadPin();}else msg('pinm',j.error,false);}catch(x){}};
-$('pinrst').onclick=async()=>{if(!await ask('Скинути PIN-код?\nКоманди /queue і /reboot у Telegram перестануть працювати, доки не задасте новий.'))return;
+$('pinrst').onclick=async()=>{if(!await ask('Скинути PIN-код?\nКнопок під /status у Telegram не буде, доки не задасте новий.'))return;
  try{const j=await api('/api/tgpin/reset',{});
   if(j.ok){msg('pinm','PIN-код скинуто',true);loadPin();}else msg('pinm',j.error,false);}catch(x){}};
 $('pwf').onsubmit=async e=>{e.preventDefault();const fd=new FormData(e.target);
@@ -583,8 +583,8 @@ $('apf').onsubmit=async e=>{e.preventDefault();
   if(j.ok){e.target.reset();msg('apm','Пароль змінено ✅ Діятиме з наступного ввімкнення точки доступу',true);loadWifi();}
   else msg('apm',j.error,false);}catch(x){}};
 $('logout').onclick=async()=>{try{await api('/api/logout',{});}catch(x){}location.href='/';};
-$('clear').onclick=async()=>{if(!await ask('Очистити статистику відключень?'))return;
- try{const j=await api('/api/clear_stats',{});msg('stm',j.ok?'Статистику очищено':j.error,j.ok);setTimeout(refresh,500);}catch(x){}};
+$('clear').onclick=async()=>{if(!await ask('Очистити статистику й журнал? Повернути їх не вийде'))return;
+ try{const j=await api('/api/clear_stats',{});msg('stm',j.ok?'Статистику й журнал очищено':j.error,j.ok);setTimeout(refresh,500);}catch(x){}};
 $('restart').onclick=async()=>{if(!await ask('Перезавантажити пристрій?'))return;
  try{await api('/api/restart',{});msg('svm','Перезавантаження… оновіть сторінку за ~20 с',true);}catch(x){}};
 refresh();setInterval(refresh,5000);

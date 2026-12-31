@@ -473,6 +473,22 @@ static void test_status()
     check("журнал заново", has(sent(kOwner, d29(14, 4), d29(14, 5)), "Сьогодні, дані з 13:30\n🔴 Не було 34 хв (100 %)\nВимикали 1 раз"));
     check("після перезапуску", has(sent(kOwner, d29(14, 6)), "🕐 Час відключення: 13:30 (36 хв)\n📊 К-сть відключень за сьогодні: 1\n\n"));
 
+    world(d29(12, 0));   // Київ: спершу десяток, потім черга; найдовший /status — на паузі й без Cloudflare
+    sim_nvs_put("sched_reg", "kyiv", 5);
+    sim_nvs_put("sched_grp", "60.1", 5);
+    sim_nvs_put("ping_url", "https://down.example.com", 25);
+    say_at(d29(12, 10), kOwner, "/status");
+    say_at(d29(12, 10, 10), kOwner, "4321");
+    press_at(d29(12, 11), kOwner, "m:q");
+    press_at(d29(12, 12), kOwner, "r:51");
+    press_at(d29(12, 13), kOwner, "q:51.1");
+    press_at(d29(12, 14), kOwner, "p:0");
+    say_at(d29(12, 15), kOwner, "/status");
+    run("Київ", d29(12, 20));
+    check("Київ: черги", has(sent(kOwner, d29(12, 11), d29(12, 12)), "60.1") && has(sent(kOwner, d29(12, 13), d29(12, 14)), "✅ Ваша черга тепер 51.1"));
+    check("на паузі", has(sent(kOwner, d29(12, 15)), "⏸ На паузі, поки не знімете\n📟 Стан системи") &&
+          has(sent(kOwner, d29(12, 15)), "Регіон: Київ\n🔢 Черга: 51.1") && count("sendMessage", "▶️ Зняти паузу") == 1);
+
     static const char *const kGroupStates[][3] = {
         {"member", "1", "працює, у групі бот — звичайний учасник"}, {"member", "", "працює, у групі не бачить запитання „Світло?“"},
         {"left", "1", "працює, але бота немає в групі"}, {"", "1", "працює, але бота немає в групі"},
