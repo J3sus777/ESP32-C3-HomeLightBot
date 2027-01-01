@@ -23,6 +23,65 @@ int64_t sched_midnight(int64_t ts, int day_offset)
     return static_cast<int64_t>(mktime(&tm));
 }
 
+// Кінець проміжку, що починається з i («можливо» — окремим проміжком)
+static int run_end(const uint8_t *half, int i)
+{
+    int j = i;
+    while (j < kSchedHalves && half[j] == half[i]) {
+        j++;
+    }
+    return j;
+}
+
+// false — не вмістилося: рядок лишається без обрізаного хвоста й незакритих тегів
+static bool add_run(char *buf, size_t size, size_t *n, int i, int j, bool maybe, bool bold)
+{
+    const int w = snprintf(buf + *n, size - *n, "%s%s%02d:%02d–%02d:%02d%s%s", *n ? ", " : "", bold ? "<b>" : "", i / 2,
+                           (i % 2) * 30, j / 2, (j % 2) * 30, maybe ? " (можливо)" : "", bold ? "</b>" : "");
+    if (w < 0 || static_cast<size_t>(w) >= size - *n) {
+        buf[*n] = '\0';
+        return false;
+    }
+    *n += static_cast<size_t>(w);
+    return true;
+}
+
+void sched_day_text(const uint8_t *half, const uint8_t *old, char *buf, size_t size, int *off_min)
+{
+    buf[0] = '\0';
+    size_t n = 0;
+    int mins = 0;
+    bool fits = true;
+    for (int i = 0, j; i < kSchedHalves; i = j) {
+        j = run_end(half, i);
+        if (!sched_is_off(half[i])) {
+            continue;
+        }
+        mins += (j - i) * 30;
+        const bool same = old && old[i] == half[i] && (i == 0 || old[i - 1] != old[i]) && run_end(old, i) == j;
+        fits = fits && add_run(buf, size, &n, i, j, half[i] == kSlotMaybe, old && !same);
+    }
+    if (off_min) {
+        *off_min = mins;
+    }
+}
+
+void sched_removed_text(const uint8_t *half, const uint8_t *old, char *buf, size_t size)
+{
+    buf[0] = '\0';
+    size_t n = 0;
+    for (int i = 0, j; i < kSchedHalves; i = j) {
+        j = run_end(old, i);
+        bool left = !sched_is_off(old[i]);
+        for (int k = i; k < j && !left; k++) {
+            left = sched_is_off(half[k]);
+        }
+        if (!left && !add_run(buf, size, &n, i, j, old[i] == kSlotMaybe, false)) {
+            break;
+        }
+    }
+}
+
 uint8_t sched_slot_at(const SchedDay *days, int64_t ts)
 {
     const struct tm tm = local(ts);

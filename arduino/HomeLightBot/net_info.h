@@ -11,6 +11,7 @@ void net_get_ip(char *buf, size_t size);   // "" якщо адреси нема�
 void net_get_mac(char *buf, size_t size);  // MAC-адреса Wi-Fi "AA:BB:CC:DD:EE:FF"
 int net_get_rssi();             // 0 якщо немає з'єднання
 bool net_has_credentials();
+bool net_has_wifi_pass();                  // для збереженої мережі задано пароль
 void net_get_ssid(char *buf, size_t size); // збережена мережа ("" — не задано)
 bool net_save_credentials(const char *ssid, const char *pass);   // перезапуск робить той, хто викликав
 bool net_clear_credentials();

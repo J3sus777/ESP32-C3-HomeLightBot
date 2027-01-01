@@ -486,14 +486,9 @@ static esp_err_t h_tg_get(httpd_req_t *req)
     }
     TelegramSettings tg;
     state_get_telegram(&tg);
-    // Токен не віддаємо — лише останні 4 символи; Chat ID і Group ID — лише чи їх задано
-    char hint[8] = "";
-    size_t tl = strlen(tg.token);
-    if (tl >= 4) {
-        snprintf(hint, sizeof(hint), "%s", tg.token + tl - 4);
-    }
-    char json[160];
-    snprintf(json, sizeof(json), "{\"token_hint\":\"%s\",\"chat\":%s,\"group\":%s}", hint, tg.chat_id[0] ? "true" : "false",
+    // Токен, Chat ID і Group ID не віддаємо — лише чи їх задано
+    char json[64];
+    snprintf(json, sizeof(json), "{\"token\":%s,\"chat\":%s,\"group\":%s}", tg.token[0] ? "true" : "false", tg.chat_id[0] ? "true" : "false",
              tg.group_id[0] ? "true" : "false");
     return send_json(req, "200 OK", json);
 }
@@ -578,8 +573,8 @@ static esp_err_t h_ping_get(httpd_req_t *req)
     net_json_escape(url_esc, sizeof(url_esc), pi.url);
     char json[cfg::kPingUrlMaxLen * 2 + 160];
     snprintf(json, sizeof(json),
-             "{\"url\":\"%s\",\"key_hint\":\"%s\",\"interval_s\":%u,\"interval_min_s\":%u,\"interval_max_s\":%u}",
-             url_esc, pi.key_hint, (unsigned)(pi.interval_ms / 1000), (unsigned)(cfg::kPingIntervalMinMs / 1000),
+             "{\"url\":\"%s\",\"key\":%s,\"interval_s\":%u,\"interval_min_s\":%u,\"interval_max_s\":%u}",
+             url_esc, pi.key_hint[0] ? "true" : "false", (unsigned)(pi.interval_ms / 1000), (unsigned)(cfg::kPingIntervalMinMs / 1000),
              (unsigned)(cfg::kPingIntervalMaxMs / 1000));
     return send_json(req, "200 OK", json);
 }
@@ -894,9 +889,10 @@ static esp_err_t h_wifi_get(httpd_req_t *req)
     memset(ap_pass, 0, sizeof(ap_pass));
     char json[768];
     snprintf(json, sizeof(json),
-             "{\"ssid\":\"%s\",\"connected\":%s,\"ap\":%s,\"ap_ssid\":\"%s\",\"ap_pass\":\"%s\","
+             "{\"ssid\":\"%s\",\"pass\":%s,\"connected\":%s,\"ap\":%s,\"ap_ssid\":\"%s\",\"ap_pass\":\"%s\","
              "\"ap_left\":%u,\"ap_clients\":%d,\"ap_min\":%u}",
-             ssid_esc, g_have_ip ? "true" : "false", net_ap_active() ? "true" : "false", ap_ssid, pass_esc,
+             ssid_esc, net_has_wifi_pass() ? "true" : "false", g_have_ip ? "true" : "false",
+             net_ap_active() ? "true" : "false", ap_ssid, pass_esc,
              static_cast<unsigned>(net_ap_left_s()), net_ap_clients(),
              static_cast<unsigned>(cfg::kApTimeoutMs / 60000));
     memset(pass_esc, 0, sizeof(pass_esc));
@@ -925,15 +921,12 @@ static esp_err_t h_wifi_post(httpd_req_t *req)
     }
     char cur[cfg::kSsidMaxLen + 1];
     net_get_ssid(cur, sizeof(cur));
-    if (pl == 0 && strcmp(cur, ssid) == 0) {
-        memset(pass, 0, sizeof(pass));
-        return json_err(req, "400 Bad Request", "Введіть пароль Wi-Fi");
-    }
+    const bool keep = pl == 0 && strcmp(cur, ssid) == 0;   // та сама мережа, порожній пароль — не змінювати
     if (pl != 0 && (pl < cfg::kWifiPassMinLen || pl > cfg::kWifiPassMaxLen - 1)) {
         memset(pass, 0, sizeof(pass));
         return json_err(req, "400 Bad Request", "Пароль Wi-Fi: від 8 до 63 символів (порожньо — відкрита мережа)");
     }
-    bool ok = net_save_credentials(ssid, pass);
+    bool ok = keep || net_save_credentials(ssid, pass);
     memset(pass, 0, sizeof(pass));
     if (!ok) {
         return json_err(req, "500 Internal Server Error", "Не вдалося зберегти");

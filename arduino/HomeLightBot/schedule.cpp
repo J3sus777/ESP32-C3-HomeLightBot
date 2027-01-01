@@ -54,7 +54,7 @@ constexpr uint32_t kCacheVersion = 2;
 SemaphoreHandle_t s_mtx;
 TaskHandle_t s_task;
 Cache s_cache;                    // під s_mtx
-Cache s_old;                      // під s_mtx: графік до останньої зміни (для «Було: …»)
+Cache s_old;                      // під s_mtx: графік до останньої зміни (що змінилося)
 char s_group[kSchedGroupLen];     // під s_mtx; "" — синхронізацію вимкнено
 char s_region[kSchedRegionLen];   // під s_mtx; "" — синхронізацію вимкнено
 uint32_t s_gen;                   // під s_mtx; змінюється з кожною зміною черги
@@ -1527,63 +1527,36 @@ RestoreVerdict schedule_classify_restore(int64_t off_ts, int64_t on_ts)
     return v;
 }
 
-// Під s_mtx: проміжки без світла з графіка c
-static bool day_text(const Cache &c, int day_offset, char *buf, size_t size, int *off_min)
+bool schedule_day_text(int day_offset, char *buf, size_t size, int *off_min, char *removed, size_t removed_size)
 {
     buf[0] = '\0';
     if (off_min) {
         *off_min = 0;
     }
-    const Day *day = find_day(c, local_midnight(time(nullptr), day_offset));
+    if (removed) {
+        removed[0] = '\0';
+    }
+    if (!time_is_synced()) {
+        return false;
+    }
+    const int64_t mid = local_midnight(time(nullptr), day_offset);
+    Lock l;
+    const Day *day = find_day(s_cache, mid);
     if (!day) {
         return false;
     }
-    size_t n = 0;
-    for (int i = 0; i < kHalves;) {
-        if (!is_off(day->half[i])) {
-            i++;
-            continue;
-        }
-        int j = i;
-        while (j < kHalves && day->half[j] == day->half[i]) {   // «можливо» — окремим проміжком
-            j++;
-        }
-        if (off_min) {
-            *off_min += (j - i) * 30;
-        }
-        int written = snprintf(buf + n, size - n, "%s%02d:%02d–%02d:%02d%s", n ? ", " : "", i / 2, (i % 2) * 30,
-                               j / 2, (j % 2) * 30, day->half[i] == kMaybe ? " (можливо)" : "");
-        if (written < 0 || static_cast<size_t>(written) >= size - n) {
-            buf[n] = '\0';   // не вмістилося — без обрізаного хвоста
-            break;
-        }
-        n += static_cast<size_t>(written);
-        i = j;
+    const Day *old = nullptr;
+    if (removed && !strcmp(s_old.group, s_group) && !strcmp(s_old.region, s_region)) {
+        old = find_day(s_old, mid);
     }
-    if (n == 0) {
+    sched_day_text(day->half, old ? old->half : nullptr, buf, size, off_min);
+    if (old) {
+        sched_removed_text(day->half, old->half, removed, removed_size);
+    }
+    if (!buf[0]) {
         snprintf(buf, size, "відключень немає");
     }
     return true;
-}
-
-bool schedule_day_text(int day_offset, char *buf, size_t size, int *off_min)
-{
-    buf[0] = '\0';
-    if (!time_is_synced()) {
-        return false;
-    }
-    Lock l;
-    return day_text(s_cache, day_offset, buf, size, off_min);
-}
-
-bool schedule_old_day_text(int day_offset, char *buf, size_t size)
-{
-    buf[0] = '\0';
-    if (!time_is_synced()) {
-        return false;
-    }
-    Lock l;
-    return !strcmp(s_old.group, s_group) && !strcmp(s_old.region, s_region) && day_text(s_old, day_offset, buf, size, nullptr);
 }
 
 bool schedule_next_off(int64_t ts, int64_t *start, int64_t *end, bool *possible)

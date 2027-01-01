@@ -112,7 +112,7 @@ input:focus,select:focus{border-color:#5ea8ff;background:#141b24;box-shadow:0 0 
 <div class="warnbox hidden" id="tgwarn">Токен або chat ID не задано — сповіщення в Telegram не надсилаються.</div>
 <form id="tgf">
 <label>Токен бота</label>
-<input type="password" name="token" id="token" autocomplete="off" placeholder="порожньо — не змінювати">
+<input type="password" name="token" id="token" autocomplete="off">
 <label>Власник (Chat ID)</label>
 <input type="text" name="chat_id" id="chat_id" inputmode="numeric" autocomplete="off" required>
 <label>Група (Group ID)</label>
@@ -130,7 +130,7 @@ input:focus,select:focus{border-color:#5ea8ff;background:#141b24;box-shadow:0 0 
 <label>Адреса Worker'а</label>
 <input type="url" name="url" id="purl" maxlength="120" autocomplete="off" placeholder="https://назва.піддомен.workers.dev">
 <label>Ключ (PING_KEY)</label>
-<input type="password" name="key" id="pkey" maxlength="64" autocomplete="off" placeholder="лише латинські літери й цифри">
+<input type="password" name="key" id="pkey" maxlength="64" autocomplete="off">
 <label>Періодичність ping кожні Х сек.</label>
 <input type="number" name="interval" id="pint" min="120" max="300" step="1" inputmode="numeric" required>
 <div class="muted" id="pinth"></div>
@@ -192,12 +192,13 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 <label>Назва мережі (SSID)</label>
 <input type="text" name="ssid" id="ssid" maxlength="32" autocomplete="off" required placeholder="виберіть у списку або введіть (прихована мережа)">
 <label>Пароль Wi-Fi</label>
-<input type="password" name="pass" id="wpass" maxlength="63" autocomplete="off" placeholder="порожньо — відкрита мережа">
+<input type="password" name="pass" id="wpass" maxlength="63" autocomplete="off">
 <input type="submit" class="btn" value="ЗБЕРЕГТИ І ПІДКЛЮЧИТИСЯ">
 </form>
 <div class="msg" id="wfm"></div>
 <p class="muted hidden" id="i_wf">Після збереження пристрій перезавантажиться і підключиться до нової мережі. Якщо пароль
-неправильний, через 3 хв знову ввімкнеться точка доступу.</p>
+неправильний, через 3 хв знову ввімкнеться точка доступу. Порожнє поле пароля: для збереженої мережі пароль
+не зміниться, нова мережа підключиться як відкрита.</p>
 </div>
 <div class="card">
 <h3>Точка доступу для налаштування<button type="button" class="inf" data-i="i_ap" aria-label="Пояснення" aria-expanded="false">i</button></h3>
@@ -207,7 +208,7 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 <button class="btn sec" id="apbtn">Увімкнути</button>
 <form id="apf">
 <label style="margin-top:14px">Новий пароль точки доступу</label>
-<input type="password" name="ap_pass" minlength="8" maxlength="63" autocomplete="new-password" required>
+<input type="password" name="ap_pass" id="npap" minlength="8" maxlength="63" autocomplete="new-password" required>
 <input type="submit" class="btn sec" value="ЗМІНИТИ ПАРОЛЬ ТОЧКИ ДОСТУПУ">
 </form>
 <div class="msg" id="apm"></div>
@@ -226,9 +227,9 @@ Worker — cloudflare_algoritm.md у проєкті. Порожнє поле к�
 <input type="password" name="current" id="cur" autocomplete="current-password" required>
 </div>
 <label>Новий пароль</label>
-<input type="password" name="new" minlength="8" maxlength="64" autocomplete="new-password" required>
+<input type="password" name="new" id="npw" minlength="8" maxlength="64" autocomplete="new-password" required>
 <label>Повторіть новий пароль</label>
-<input type="password" name="repeat" minlength="8" maxlength="64" autocomplete="new-password" required>
+<input type="password" name="repeat" id="npw2" minlength="8" maxlength="64" autocomplete="new-password" required>
 <input type="submit" class="btn" id="pwbtn" value="ЗМІНИТИ ПАРОЛЬ">
 </form>
 <button class="btn sec" id="pwrst">Скинути пароль</button>
@@ -297,6 +298,8 @@ const set=(id,t)=>{$(id).textContent=t;};
 // Пояснення — за кружечком «i»
 document.querySelectorAll('.inf').forEach(b=>{const p=$(b.dataset.i);b.parentNode.after(p);
  b.onclick=e=>{e.preventDefault();b.setAttribute('aria-expanded',!p.classList.toggle('hidden'));};});
+// Приховані поля: самі дані плата не віддає, лише чи їх задано
+const hint=(id,on)=>{$(id).placeholder=on?'Дані задано':'Дані не задано';};
 function msg(id,t,ok){const e=$(id);e.textContent=t;e.className='msg '+(ok?'ok':'bad');}
 // Власне вікно підтвердження: вбудований браузер входу в мережу (captive portal) на телефонах
 // не показує confirm()/alert() — кнопки «тихо» нічого не робили б
@@ -374,7 +377,7 @@ $('sgchk').onclick=async()=>{try{const j=await api('/api/schedule/check',{});
   if(c.state>=2){msg('sgm',(c.state===2?'Зв\'язок з дзеркалом графіка є ✅ ':'Немає зв\'язку з дзеркалом графіка ❌ ')+c.text,c.state===2);loadSched();return;}}
  msg('sgm','Дзеркало не відповіло за 40 с — перевірте журнал плати',false);}catch(x){}};
 function applyPw(p){
- hasPw=p;$('nopw').classList.toggle('hidden',p);
+ hasPw=p;['cur','npw','npw2'].forEach(i=>hint(i,p));$('nopw').classList.toggle('hidden',p);
  $('curwrap').classList.toggle('hidden',!p);$('cur').required=p;
  set('pwh',p?'Зміна пароля':'Задати пароль');$('pwbtn').value=p?'ЗМІНИТИ ПАРОЛЬ':'ЗАДАТИ ПАРОЛЬ';
  $('logoutc').classList.toggle('hidden',!p);
@@ -413,16 +416,15 @@ async function refresh(){
 }
 async function loadTg(){
  try{const t=await api('/api/telegram');
-  $('token').placeholder=t.token_hint?('…'+t.token_hint+' (порожньо — не змінювати)'):'вставте токен від @BotFather';
-  // Самі номери плата не віддає; порожнє поле — не змінювати
+  // Порожнє поле — не змінювати
   $('chat_id').value=$('group_id').value='';$('chat_id').required=!t.chat;
-  $('chat_id').placeholder=t.chat?'Дані задано':'лише цифри';$('group_id').placeholder=t.group?'Дані задано':'-100…';
+  hint('token',t.token);hint('chat_id',t.chat);hint('group_id',t.group);
   $('tggoff').classList.toggle('hidden',!t.group);}catch(e){}
 }
 async function loadPing(){
  try{const p=await api('/api/ping');
   $('purl').value=p.url;$('pint').value=p.interval_s;$('pint').min=p.interval_min_s;$('pint').max=p.interval_max_s;pintHint();
-  $('pkey').placeholder=p.key_hint?('…'+p.key_hint+' (порожньо — не змінювати)'):'лише латинські літери й цифри';
+  hint('pkey',p.key);
   $('poff').classList.toggle('hidden',!p.url);}catch(e){}
 }
 // Результат пінгу — через кілька секунд, у повідомленні під кнопками
@@ -506,7 +508,7 @@ $('onow').onclick=async()=>{if(!await ask('Оновити прошивку за�
 $('ocan').onclick=async()=>{if(!await ask('Скасувати заплановане оновлення?'))return;
  try{const j=await api('/api/ota/cancel',{});if(j.ok){msg('om','Оновлення скасовано',true);loadOta();}else msg('om',j.error,false);}catch(x){}};
 async function loadPin(){try{const p=await api('/api/tgpin');
- set('pinst',p.pin_set?'задано ✅':'не задано — керування з Telegram вимкнено');$('pinrst').classList.toggle('hidden',!p.pin_set);}catch(e){}}
+ hint('tgpin',p.pin_set);set('pinst',p.pin_set?'задано ✅':'не задано — керування з Telegram вимкнено');$('pinrst').classList.toggle('hidden',!p.pin_set);}catch(e){}}
 $('pinf').onsubmit=async e=>{e.preventDefault();
  try{const j=await api('/api/tgpin',{pin:$('tgpin').value});$('tgpin').value='';
   if(j.ok){msg('pinm','PIN-код збережено ✅',true);loadPin();}else msg('pinm',j.error,false);}catch(x){}};
@@ -526,13 +528,15 @@ $('pwrst').onclick=async()=>{const c=$('cur').value;
  try{const j=await api('/api/password/reset',{current:c});
   if(j.ok){$('pwf').reset();applyPw(false);msg('pwm','Пароль скинуто. Задайте новий, щоб захистити сторінку',true);}
   else msg('pwm',j.error,false);}catch(x){}};
-let apPass='',apOn=false,apShown=false,savedSsid='',scanned=false,scanning=false,netList=[];
+let apPass='',apOn=false,apShown=false,savedSsid='',savedPass=false,scanned=false,scanning=false,netList=[];
+const passHint=()=>hint('wpass',savedPass&&$('ssid').value===savedSsid);
 async function loadWifi(){
  try{const w=await api('/api/wifi');
   if((w.ssid||'')!==savedSsid){savedSsid=w.ssid||'';if(netList.length)renderNets();}
   set('wssid',w.ssid||'не задано');
   set('wstate',w.connected?'підключено ✅':(w.ssid?'немає з\'єднання':'—'));
   if(!$('ssid').value&&w.ssid)$('ssid').value=w.ssid;
+  savedPass=w.pass;passHint();hint('npap',!!w.ap_pass);
   apOn=w.ap;apPass=w.ap_pass;set('apmin',w.ap_min);
   set('apst',w.ap?('увімкнена'+(w.ap_left?', ще ~'+Math.ceil(w.ap_left/60)+' хв':'')+', клієнтів: '+w.ap_clients):'вимкнена');
   set('apssid',w.ap_ssid);set('appass',apShown?apPass:'••••••••');
@@ -556,8 +560,7 @@ function renderNets(){
   for(let i=1;i<=4;i++){const x=document.createElement('i');x.style.height=(2+i*3)+'px';if(i<=q)x.className='on';b.appendChild(x);}
   sg.append(n.l?'🔒':'відкрита',b);
   r.append(nm,sg);
-  r.onclick=()=>{$('ssid').value=n.s;$('wpass').value='';
-   $('wpass').placeholder=n.l?'пароль від «'+n.s+'»':'відкрита мережа — пароль не потрібен';
+  r.onclick=()=>{$('ssid').value=n.s;$('wpass').value='';passHint();
    renderNets();if(n.l)$('wpass').focus();};
   d.appendChild(r);});
 }
@@ -576,8 +579,9 @@ async function scan(){
  finally{scanning=false;btn.disabled=false;btn.textContent='🔄 Оновити';}
 }
 $('scan').onclick=scan;
-$('ssid').oninput=()=>{if(netList.length)renderNets();};
+$('ssid').oninput=()=>{passHint();if(netList.length)renderNets();};
 $('wff').onsubmit=async e=>{e.preventDefault();const fd=new FormData(e.target);
+ if(!fd.get('pass')&&fd.get('ssid')!==savedSsid&&netList.some(n=>n.l&&n.s===fd.get('ssid'))){msg('wfm','Введіть пароль Wi-Fi',false);return;}
  if(!await ask('Підключитися до «'+fd.get('ssid')+'»?\nПристрій перезавантажиться, точка доступу вимкнеться.'))return;
  msg('wfm','Зберігаю…',true);
  try{const j=await api('/api/wifi',fd);
@@ -599,7 +603,7 @@ $('clear').onclick=async()=>{if(!await ask('Очистити статистик�
  try{const j=await api('/api/clear_stats',{});msg('stm',j.ok?'Статистику й журнал очищено':j.error,j.ok);setTimeout(refresh,500);}catch(x){}};
 $('restart').onclick=async()=>{if(!await ask('Перезавантажити пристрій?'))return;
  try{await api('/api/restart',{});msg('svm','Перезавантаження… оновіть сторінку за ~20 с',true);}catch(x){}};
-refresh();setInterval(refresh,5000);
+applyPw(hasPw);refresh();setInterval(refresh,5000);
 </script>
 </body>
 </html>

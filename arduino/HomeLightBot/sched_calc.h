@@ -48,6 +48,11 @@ inline bool sched_is_off(uint8_t s) { return s == kSlotOff || s == kSlotMaybe; }
 // known — до якого часу графік відомий, якщо кінець невідомий.
 int64_t sched_block_end(const SchedDay *days, int64_t ts, int64_t *known = nullptr);
 int64_t sched_block_start(const SchedDay *days, int64_t ts);
+// Проміжки без світла: "04:00–08:00, 17:00–19:00 (можливо)"; "" — відключень немає.
+// old — графік до зміни (nullptr — не порівнювати): проміжки, яких у ньому не було, — у <b>…</b>.
+void sched_day_text(const uint8_t *half, const uint8_t *old, char *buf, size_t size, int *off_min = nullptr);
+// Проміжки з old, від яких у новому графіку нічого не лишилося; "" — таких немає
+void sched_removed_text(const uint8_t *half, const uint8_t *old, char *buf, size_t size);
 // Чи було відключення о ts за графіком (групу заповнює той, хто викликав)
 SchedVerdict sched_classify(const SchedDay *days, int64_t ts);
 // Останній проміжок без світла, що закінчився після after і не пізніше now; 0 — такого немає

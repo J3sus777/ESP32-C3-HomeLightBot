@@ -85,5 +85,42 @@ int main()
     check_eq("нагадування", buf, "⏳ Орієнтовний час відключення: 13:00–22:00 (за графіком)");
     sched_window_text(t(23, 30), 0, true, buf, sizeof(buf));
     check_eq("нагадування без кінця", buf, "⏳ Можливо, без світла: з 23:30, до котрої — ще невідомо");
+
+    // Зміни в графіку: зразок із повідомлення
+    SchedDay o[2] = {}, n[2] = {};
+    fill(o[0], 2026, 12, 29);
+    n[0] = o[0];
+    off(o[0], 0, 1); off(o[0], 8, 16); off(o[0], 21, 23); off(o[0], 29, 44);
+    off(n[0], 0, 1); off(n[0], 7, 16); off(n[0], 21, 22); off(n[0], 29, 43);
+    char big[640];
+    int mins = 0;
+    const auto text = [&](const SchedDay &a, const SchedDay *b) {
+        sched_day_text(a.half, b ? b->half : nullptr, big, sizeof(big), &mins);
+        return std::string(big);
+    };
+    const auto gone = [&](const SchedDay &a, const SchedDay &b) {
+        sched_removed_text(a.half, b.half, big, sizeof(big));
+        return std::string(big);
+    };
+    check_eq("змінені — жирним", text(n[0], &o[0]), "00:00–00:30, <b>03:30–08:00</b>, <b>10:30–11:00</b>, <b>14:30–21:30</b>");
+    check("разом", mins == 12 * 60 + 30);
+    check_eq("скорочений — не прибраний", gone(n[0], o[0]), "");
+    check_eq("без порівняння", text(n[0], nullptr), "00:00–00:30, 03:30–08:00, 10:30–11:00, 14:30–21:30");
+    n[1] = o[0];
+    off(n[1], 21, 23, kSlotOn);
+    check_eq("прибрали", gone(n[1], o[0]), "10:30–11:30");
+    check_eq("решта без змін", text(n[1], &o[0]), "00:00–00:30, 04:00–08:00, 14:30–22:00");
+    check_eq("повернули", text(o[0], &n[1]), "00:00–00:30, 04:00–08:00, <b>10:30–11:30</b>, 14:30–22:00");
+    n[1] = o[0];
+    off(n[1], 30, 32, kSlotOn);
+    check_eq("розділили", text(n[1], &o[0]), "00:00–00:30, 04:00–08:00, 10:30–11:30, <b>14:30–15:00</b>, <b>16:00–22:00</b>");
+    n[1] = o[0];
+    off(n[1], 21, 23, kSlotMaybe);
+    check_eq("стало можливим", text(n[1], &o[0]), "00:00–00:30, 04:00–08:00, <b>10:30–11:30 (можливо)</b>, 14:30–22:00");
+    off(n[1], 0, 48, kSlotOn);
+    check_eq("прибрали все", text(n[1], &o[0]) + gone(n[1], o[0]), "00:00–00:30, 04:00–08:00, 10:30–11:30, 14:30–22:00");
+    char tiny[30];
+    sched_day_text(n[0].half, o[0].half, tiny, sizeof(tiny));
+    check_eq("не вмістилося — без обірваних тегів", tiny, "00:00–00:30");
     return finish("sched_calc");
 }

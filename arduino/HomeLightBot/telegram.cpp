@@ -416,6 +416,28 @@ static void append_day(const char *label, const char *none, int day_offset)
     }
 }
 
+// Графік, який змінили: нові й змінені проміжки — жирним, прибрані — окремим рядком
+static void append_changed_day(int day_offset)
+{
+    static char day[640];       // лише задача Telegram
+    char gone[256];
+    int off_min = 0;
+    if (!schedule_day_text(day_offset, day, sizeof(day), &off_min, gone, sizeof(gone))) {
+        append(s_msg, sizeof(s_msg), day_offset ? "\nНа завтра графіка ще немає." : "\nНа сьогодні графіка немає.");
+        return;
+    }
+    if (off_min == 0) {
+        append(s_msg, sizeof(s_msg), "\nТепер відключень немає.");
+    } else {
+        char d[48];
+        fmt_duration(off_min * 60, d, sizeof(d));
+        append(s_msg, sizeof(s_msg), "\n%s\nРазом %s.", day, d);
+    }
+    if (gone[0]) {
+        append(s_msg, sizeof(s_msg), "\nПрибрали %s", gone);
+    }
+}
+
 static void append_state(const PowerState &st, bool hint);
 
 static void build_event_text(const TgEvent &ev)
@@ -490,20 +512,17 @@ static void build_event_text(const TgEvent &ev)
     }
 
     case TgEventType::SchedUpdate: {
-        char old[256];
         if (ev.sched_flags & kSchedChangeToday) {
             append(s_msg, sizeof(s_msg), "🔄 <b>Графік на сьогодні змінили</b>, черга %s", ev.sched_group);
-            append_day("Тепер без світла", "Тепер відключень немає.", 0);
-            if (schedule_old_day_text(0, old, sizeof(old))) {
-                append(s_msg, sizeof(s_msg), "\nБуло: %s.", old);
-            }
+            append_changed_day(0);
         }
         if (ev.sched_flags & (kSchedChangeTomorrow | kSchedNewTomorrow)) {
             append(s_msg, sizeof(s_msg), "%s📅 <b>%s</b>, черга %s", s_msg[0] ? "\n\n" : "",
                    (ev.sched_flags & kSchedNewTomorrow) ? "Графік на завтра" : "Графік на завтра змінили", ev.sched_group);
-            append_day("Без світла", "Відключень немає.", 1);
-            if ((ev.sched_flags & kSchedChangeTomorrow) && schedule_old_day_text(1, old, sizeof(old))) {
-                append(s_msg, sizeof(s_msg), "\nБуло: %s.", old);
+            if (ev.sched_flags & kSchedNewTomorrow) {
+                append_day("Без світла", "Відключень немає.", 1);
+            } else {
+                append_changed_day(1);
             }
         }
         break;
@@ -998,7 +1017,7 @@ static void append_state_hint(const PowerState &st)
     append_hint(st.power_on, off > 0 ? off : time_resolve(st.boot_ts, st.boot_mono_us));
 }
 
-// «🕐 Час відключення: 13:30 (5 год 3 хв)»
+// «🕐 Час відключення: 13:30 (5 год 3 хв)», «🕐 Час увімкнення: 22:02 (40 хв тому)»
 static void append_since(const PowerState &st)
 {
     const int64_t off = time_resolve(st.stats.off_ts, st.off_mono_us);
@@ -1007,8 +1026,9 @@ static void append_since(const PowerState &st)
     power_fmt_state_duration(st, d, sizeof(d));
     clock_text(st.power_on ? time_resolve(st.since_ts, st.since_mono_us) : off, at, sizeof(at));
     const int64_t age = power_state_age_s(st);
-    append(s_msg, sizeof(s_msg), "\n🕐 Час %s: %s (%s)", st.power_on ? "увімкнення" : "відключення",
-           at[0] ? at : "невідомо", at[0] && age >= 0 && age < 60 ? "щойно" : d);
+    append(s_msg, sizeof(s_msg), "\n🕐 Час %s: %s (%s%s)", st.power_on ? "увімкнення" : "відключення",
+           at[0] ? at : "невідомо", at[0] && age >= 0 && age < 60 ? "щойно" : d,
+           st.power_on && age >= 60 ? " тому" : "");
 }
 
 // «🔴 Світло відсутнє», ⏳ (якщо hint), «🕐 Час відключення: 13:30 (5 год 3 хв)»
