@@ -282,6 +282,12 @@ bool net_has_credentials()
     return s_ssid[0] != '\0';
 }
 
+bool net_has_wifi_pass()
+{
+    Lock l;
+    return s_ssid[0] && s_pass[0];
+}
+
 void net_get_ssid(char *buf, size_t size)
 {
     Lock l;

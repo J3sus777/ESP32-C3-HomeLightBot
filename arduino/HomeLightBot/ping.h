@@ -1,5 +1,5 @@
 // Бот Cloudflare: пінг GET <Worker>/ping?key=<ключ> із заданою періодичністю.
-// Без пінгу годину Worker сам сповіщає в Telegram (cloudflare_algoritm.md).
+// Без пінгу 15 хв Worker сам сповіщає в Telegram (cloudflare_algoritm.md).
 #pragma once
 
 #include <cstddef>
@@ -17,7 +17,7 @@ struct PingInfo {
     int64_t last_ok_mono_us;            // те саме за esp_timer (-1 — ще не було в цьому завантаженні)
     int64_t last_try_mono_us;           // остання спроба (-1 — ще не було)
     bool last_ok;                       // результат останньої спроби
-    char error[72];                     // текст останньої помилки
+    char error[160];                    // текст останньої помилки (кирилиця — 2 байти на літеру)
     uint32_t ok_count, fail_count;      // з запуску
     uint32_t interval_ms;               // періодичність пінгу
 };

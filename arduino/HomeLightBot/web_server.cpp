@@ -16,7 +16,9 @@
 #include "app_state.h"
 #include "auth.h"
 #include "config.h"
+#include "dtek_channel.h"
 #include "net_info.h"
+#include "ota.h"
 #include "ping.h"
 #include "power_monitor.h"
 #include "schedule.h"
@@ -71,9 +73,11 @@ static esp_err_t json_ok(httpd_req_t *req) { return send_json(req, "200 OK", "{\
 
 static esp_err_t json_err(httpd_req_t *req, const char *status, const char *msg)
 {
-    char buf[160];
+    char esc[320];
+    char buf[360];   // кирилиця — 2 байти на літеру: у 160 довгі пояснення обрізалися й ламали JSON
     ESP_LOGW(TAG, "%s → %s: %s", req->uri, status, msg);
-    snprintf(buf, sizeof(buf), "{\"ok\":false,\"error\":\"%s\"}", msg);
+    net_json_escape(esc, sizeof(esc), msg);
+    snprintf(buf, sizeof(buf), "{\"ok\":false,\"error\":\"%s\"}", esc);
     return send_json(req, status, buf);
 }
 
@@ -112,7 +116,7 @@ static bool check_origin(httpd_req_t *req)
 static bool require_auth(httpd_req_t *req)
 {
     if (req->method == HTTP_POST) {
-        ESP_LOGI(TAG, "POST %s", req->uri);   // діагностика: видно, чи дійшов запит
+        ESP_LOGI(TAG, "POST %s", req->uri);
     }
     if (!check_origin(req)) {
         ESP_LOGW(TAG, "POST %s відхилено: немає заголовка X-LW", req->uri);
@@ -150,7 +154,7 @@ static void client_ip(httpd_req_t *req, char *out, size_t size)
 #endif
 }
 
-// Сповіщення власнику і в групу: спроба увімкнула блокування входу (не частіше kLoginAlertRepeatSec)
+// Сповіщення про блокування входу (не частіше kLoginAlertRepeatSec)
 static void login_fail_alert(httpd_req_t *req, bool just_locked)
 {
     static int64_t last_us = -1;
@@ -333,8 +337,8 @@ static esp_err_t h_login(httpd_req_t *req)
     memset(pw, 0, sizeof(pw));
     login_fail_alert(req, just_locked);
     if (r == AuthResult::Locked) {
-        char msg[96];
-        snprintf(msg, sizeof(msg), "Забагато невірних паролів. Вхід заблоковано, зачекайте %u хв", (unsigned)((left + 59) / 60));
+        char msg[160];
+        snprintf(msg, sizeof(msg), "Забагато неправильних паролів. Спробуйте за %u хв", (unsigned)((left + 59) / 60));
         return json_err(req, "429 Too Many Requests", msg);
     }
     if (r != AuthResult::Ok) {
@@ -430,7 +434,7 @@ static esp_err_t h_status(httpd_req_t *req)
     } else {
         snprintf(last_out, sizeof(last_out), "—");
     }
-    power_fmt_outage_duration(st, cur_out, sizeof(cur_out));
+    power_fmt_state_duration(st, cur_out, sizeof(cur_out));
     fmt_duration(esp_timer_get_time() / 1000000, uptime, sizeof(uptime));
     net_get_ip(ip, sizeof(ip));
     char mac[18];
@@ -443,16 +447,20 @@ static esp_err_t h_status(httpd_req_t *req)
     if (!time_next_dst_date(dst_next, sizeof(dst_next), &dst_to_summer)) {
         dst_next[0] = '\0';
     }
-    char ping[256];
-    char ping_esc[300];
+    char ping[384];
+    char ping_esc[420];
     ping_status_text(ping, sizeof(ping));
     net_json_escape(ping_esc, sizeof(ping_esc), ping);
 
-    char json[1856];   // запас: найдовші since/cur_out/ssid/ntp/ping разом
+    uint32_t fl_used = 0;
+    uint32_t fl_total = 0;
+    ota_flash_usage(&fl_used, &fl_total);
+
+    static char json[2048];   // лише HTTP-задача: на її стеку (6 КБ) стільки тримати ризиковано
     snprintf(json, sizeof(json),
              "{\"power\":%s,\"since\":\"%s\",\"outages\":%u,\"last_out\":\"%s\",\"cur_out\":\"%s\","
              "\"time\":\"%s\",\"wifi\":%s,\"ip\":\"%s\",\"mac\":\"%s\",\"rssi\":%d,\"ssid\":\"%s\",\"ap\":%s,\"ap_left\":%u,"
-             "\"heap\":%u,\"heap_min\":%u,\"heap_blk\":%u,\"heap_total\":%u,\"uptime\":\"%s\",\"ntp\":\"%s\",\"dst\":%d,\"dst_next\":\"%s\",\"dst_to_summer\":%s,\"tg\":%s,\"tg_test\":%d,\"ping_on\":%s,\"ping\":\"%s\",\"pw\":%s,\"fw\":\"%s\"}",
+             "\"heap\":%u,\"heap_min\":%u,\"heap_blk\":%u,\"heap_total\":%u,\"uptime\":\"%s\",\"ntp\":\"%s\",\"dst\":%d,\"dst_next\":\"%s\",\"dst_to_summer\":%s,\"tg\":%s,\"tg_test\":%d,\"ping_on\":%s,\"ping\":\"%s\",\"pw\":%s,\"fw\":\"%s\",\"fl_used\":%u,\"fl_total\":%u}",
              st.power_on ? "true" : "false", since, (unsigned)st.stats.outage_cnt, last_out, cur_out, now_s,
              g_have_ip ? "true" : "false", ip, mac, net_get_rssi(), ssid_esc, net_ap_active() ? "true" : "false",
              static_cast<unsigned>(net_ap_left_s()),
@@ -464,7 +472,7 @@ static esp_err_t h_status(httpd_req_t *req)
              state_telegram_configured() ? "true" : "false", static_cast<int>(telegram_test_result()),
              ping_esc[0] && strcmp(ping, "вимкнено") ? "true" : "false", ping_esc,
              auth_has_password() ? "true" : "false",
-             cfg::kFwVersion);
+             cfg::kFwVersion, (unsigned)fl_used, (unsigned)fl_total);
     return send_json(req, "200 OK", json);
 }
 
@@ -478,15 +486,10 @@ static esp_err_t h_tg_get(httpd_req_t *req)
     }
     TelegramSettings tg;
     state_get_telegram(&tg);
-    // Токен не віддаємо — лише останні 4 символи
-    char hint[8] = "";
-    size_t tl = strlen(tg.token);
-    if (tl >= 4) {
-        snprintf(hint, sizeof(hint), "%s", tg.token + tl - 4);
-    }
-    char json[160];
-    snprintf(json, sizeof(json), "{\"token_hint\":\"%s\",\"chat_id\":\"%s\",\"group_id\":\"%s\"}", hint, tg.chat_id,
-             tg.group_id);
+    // Токен, Chat ID і Group ID не віддаємо — лише чи їх задано
+    char json[64];
+    snprintf(json, sizeof(json), "{\"token\":%s,\"chat\":%s,\"group\":%s}", tg.token[0] ? "true" : "false", tg.chat_id[0] ? "true" : "false",
+             tg.group_id[0] ? "true" : "false");
     return send_json(req, "200 OK", json);
 }
 
@@ -514,6 +517,16 @@ static esp_err_t h_tg_post(httpd_req_t *req)
             return json_err(req, "400 Bad Request", "Невірний формат токена");
         }
         copy_str(next.token, sizeof(next.token), token);
+    }
+    if (!chat[0]) {
+        copy_str(chat, sizeof(chat), cur.chat_id);
+    }
+    char off[4];
+    form_get(body, "group_off", off, sizeof(off));   // кнопка «Прибрати групу»
+    if (off[0]) {
+        group[0] = '\0';
+    } else if (!group[0]) {
+        copy_str(group, sizeof(group), cur.group_id);
     }
     if (!valid_chat_id(chat, false)) {
         return json_err(req, "400 Bad Request", "Chat ID має бути числом");
@@ -560,8 +573,8 @@ static esp_err_t h_ping_get(httpd_req_t *req)
     net_json_escape(url_esc, sizeof(url_esc), pi.url);
     char json[cfg::kPingUrlMaxLen * 2 + 160];
     snprintf(json, sizeof(json),
-             "{\"url\":\"%s\",\"key_hint\":\"%s\",\"interval_s\":%u,\"interval_min_s\":%u,\"interval_max_s\":%u}",
-             url_esc, pi.key_hint, (unsigned)(pi.interval_ms / 1000), (unsigned)(cfg::kPingIntervalMinMs / 1000),
+             "{\"url\":\"%s\",\"key\":%s,\"interval_s\":%u,\"interval_min_s\":%u,\"interval_max_s\":%u}",
+             url_esc, pi.key_hint[0] ? "true" : "false", (unsigned)(pi.interval_ms / 1000), (unsigned)(cfg::kPingIntervalMinMs / 1000),
              (unsigned)(cfg::kPingIntervalMaxMs / 1000));
     return send_json(req, "200 OK", json);
 }
@@ -650,11 +663,11 @@ static esp_err_t h_tg_check_get(httpd_req_t *req)
     if (!require_auth(req)) {
         return ESP_OK;
     }
-    char text[200];
-    char esc[420];
+    char text[320];
+    char esc[400];
     int st = static_cast<int>(telegram_check_result(text, sizeof(text)));
     net_json_escape(esc, sizeof(esc), text);
-    char json[480];
+    char json[460];
     snprintf(json, sizeof(json), "{\"state\":%d,\"text\":\"%s\"}", st, esc);
     return send_json(req, "200 OK", json);
 }
@@ -697,6 +710,103 @@ static esp_err_t h_password_reset(httpd_req_t *req)
     }
     if (auth_clear_password() != ESP_OK) {
         return json_err(req, "500 Internal Server Error", "Не вдалося скинути пароль");
+    }
+    return json_ok(req);
+}
+
+// ---------------------------------------------------------------------------
+// Оновлення прошивки (вкладка «Оновлення»)
+static esp_err_t h_ota_get(httpd_req_t *req)
+{
+    if (!require_auth(req)) {
+        return ESP_OK;
+    }
+    OtaInfo oi;
+    ota_get_info(&oi);
+    char when[24] = "";
+    if (oi.sched_ts > 0) {
+        fmt_datetime(oi.sched_ts, when, sizeof(when));
+    }
+    char json[320];
+    snprintf(json, sizeof(json),
+             "{\"supported\":%s,\"max\":%u,\"running\":\"%s\",\"staged\":\"%s\",\"sched\":%lld,"
+             "\"sched_txt\":\"%s\",\"busy\":%s,\"now\":%lld,\"pw\":%s}",
+             oi.supported ? "true" : "false", (unsigned)oi.max_size, oi.running, oi.staged, (long long)oi.sched_ts,
+             when, oi.busy ? "true" : "false", time_is_synced() ? (long long)time(nullptr) : 0LL,
+             auth_has_password() ? "true" : "false");
+    return send_json(req, "200 OK", json);
+}
+
+// Тіло — сам файл .bin; заголовок X-When: 0 — оновити зараз, інакше Unix-час
+static esp_err_t h_ota_upload(httpd_req_t *req)
+{
+    if (!require_auth(req)) {
+        return ESP_OK;
+    }
+    if (!auth_has_password()) {   // без пароля прошивку міг би залити будь-хто в мережі
+        return json_err(req, "403 Forbidden", "Спершу задайте пароль веб-інтерфейсу (вкладка «Безпека»)");
+    }
+    char hdr[24] = "0";
+    httpd_req_get_hdr_value_str(req, "X-When", hdr, sizeof(hdr));
+    long long when = strtoll(hdr, nullptr, 10);
+    if (when > 0) {
+        long long now = time_is_synced() ? (long long)time(nullptr) : 0;
+        if (!now) {
+            return json_err(req, "400 Bad Request", "Час ще не синхронізовано — заплануйте пізніше");
+        }
+        if (when < now + 60 || when > now + (long long)cfg::kOtaMaxScheduleSec) {
+            return json_err(req, "400 Bad Request", "Час оновлення — від 1 хв до 30 днів від зараз");
+        }
+    }
+    char err[128];
+    if (ota_begin(req->content_len, err, sizeof(err)) != ESP_OK) {
+        return json_err(req, "400 Bad Request", err);
+    }
+    static char buf[2048];   // лише HTTP-задача
+    size_t got = 0;
+    while (got < req->content_len) {
+        int r = httpd_req_recv(req, buf, sizeof(buf));
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            continue;
+        }
+        if (r <= 0) {
+            ota_abort();
+            ESP_LOGW(TAG, "Завантаження прошивки обірвалося (%u Б)", (unsigned)got);
+            return ESP_FAIL;
+        }
+        if (ota_write(buf, static_cast<size_t>(r), err, sizeof(err)) != ESP_OK) {
+            ota_abort();
+            return json_err(req, "500 Internal Server Error", err);
+        }
+        got += static_cast<size_t>(r);
+    }
+    if (ota_finish(when, err, sizeof(err)) != ESP_OK) {
+        return json_err(req, "400 Bad Request", err);
+    }
+    return json_ok(req);
+}
+
+static esp_err_t h_ota_cancel(httpd_req_t *req)
+{
+    if (!require_auth(req)) {
+        return ESP_OK;
+    }
+    if (ota_cancel_scheduled() != ESP_OK) {
+        return json_err(req, "400 Bad Request", "Оновлення не заплановано");
+    }
+    return json_ok(req);
+}
+
+static esp_err_t h_ota_now(httpd_req_t *req)
+{
+    if (!require_auth(req)) {
+        return ESP_OK;
+    }
+    if (!auth_has_password()) {
+        return json_err(req, "403 Forbidden", "Спершу задайте пароль веб-інтерфейсу (вкладка «Безпека»)");
+    }
+    if (ota_apply_now() != ESP_OK) {
+        return json_err(req, "400 Bad Request", "Немає завантаженої прошивки або оновлення вже триває");
     }
     return json_ok(req);
 }
@@ -779,9 +889,10 @@ static esp_err_t h_wifi_get(httpd_req_t *req)
     memset(ap_pass, 0, sizeof(ap_pass));
     char json[768];
     snprintf(json, sizeof(json),
-             "{\"ssid\":\"%s\",\"connected\":%s,\"ap\":%s,\"ap_ssid\":\"%s\",\"ap_pass\":\"%s\","
+             "{\"ssid\":\"%s\",\"pass\":%s,\"connected\":%s,\"ap\":%s,\"ap_ssid\":\"%s\",\"ap_pass\":\"%s\","
              "\"ap_left\":%u,\"ap_clients\":%d,\"ap_min\":%u}",
-             ssid_esc, g_have_ip ? "true" : "false", net_ap_active() ? "true" : "false", ap_ssid, pass_esc,
+             ssid_esc, net_has_wifi_pass() ? "true" : "false", g_have_ip ? "true" : "false",
+             net_ap_active() ? "true" : "false", ap_ssid, pass_esc,
              static_cast<unsigned>(net_ap_left_s()), net_ap_clients(),
              static_cast<unsigned>(cfg::kApTimeoutMs / 60000));
     memset(pass_esc, 0, sizeof(pass_esc));
@@ -810,15 +921,12 @@ static esp_err_t h_wifi_post(httpd_req_t *req)
     }
     char cur[cfg::kSsidMaxLen + 1];
     net_get_ssid(cur, sizeof(cur));
-    if (pl == 0 && strcmp(cur, ssid) == 0) {
-        memset(pass, 0, sizeof(pass));
-        return json_err(req, "400 Bad Request", "Введіть пароль Wi-Fi");
-    }
+    const bool keep = pl == 0 && strcmp(cur, ssid) == 0;   // та сама мережа, порожній пароль — не змінювати
     if (pl != 0 && (pl < cfg::kWifiPassMinLen || pl > cfg::kWifiPassMaxLen - 1)) {
         memset(pass, 0, sizeof(pass));
         return json_err(req, "400 Bad Request", "Пароль Wi-Fi: від 8 до 63 символів (порожньо — відкрита мережа)");
     }
-    bool ok = net_save_credentials(ssid, pass);
+    bool ok = keep || net_save_credentials(ssid, pass);
     memset(pass, 0, sizeof(pass));
     if (!ok) {
         return json_err(req, "500 Internal Server Error", "Не вдалося зберегти");
@@ -906,11 +1014,23 @@ static esp_err_t h_sched_get(httpd_req_t *req)
         fetched[0] = '\0';
     }
     static const char *const kStates[] = {"nogroup", "loading", "ok", "error"};
-    char json[512];
+    char ch_err[64];
+    char chan[96];
+    int64_t ch_ts = schedule_channel_info(ch_err, sizeof(ch_err));
+    if (ch_err[0]) {
+        snprintf(chan, sizeof(chan), "помилка: %s", ch_err);
+    } else if (ch_ts > 0) {
+        fmt_datetime(ch_ts, chan, sizeof(chan));
+    } else {
+        chan[0] = '\0';
+    }
+    char json[800];
     snprintf(json, sizeof(json),
-             "{\"group\":\"%s\",\"state\":\"%s\",\"src\":\"%s\",\"fetched\":\"%s\",\"today\":\"%s\","
-             "\"tomorrow\":\"%s\",\"err\":\"%s\"}",
-             si.group, kStates[static_cast<int>(si.state)], si.src_update, fetched, today, tomorrow, si.error);
+             "{\"region\":\"%s\",\"gmax\":%d,\"group\":\"%s\",\"state\":\"%s\",\"src\":\"%s\",\"fetched\":\"%s\",\"today\":\"%s\","
+             "\"tomorrow\":\"%s\",\"err\":\"%s\",\"emerg\":%u,\"district\":%u,\"chan\":\"%s\"}",
+             si.region, schedule_group_max(si.region), si.group, kStates[static_cast<int>(si.state)], si.src_update,
+             fetched, today, tomorrow, si.error,
+             (unsigned)schedule_emergency(), (unsigned)schedule_district(), chan);
     return send_json(req, "200 OK", json);
 }
 
@@ -921,12 +1041,35 @@ static esp_err_t h_sched_post(httpd_req_t *req)
     }
     char body[cfg::kHttpMaxBody];
     char group[kSchedGroupLen];
+    char region[kSchedRegionLen];
     if (!read_body(req, body, sizeof(body))) {
         return ESP_OK;
     }
+    form_get(body, "region", region, sizeof(region));
     form_get(body, "group", group, sizeof(group));
+    char district[4];
+    form_get(body, "district", district, sizeof(district));
+    if (district[0]) {   // район області: 0 — не вибрано, 1…7
+        if (district[0] < '0' || district[0] > '0' + kDtekDistricts || district[1]) {
+            return json_err(req, "400 Bad Request", "Невідомий район");
+        }
+        if (schedule_set_district(district[0] - '0') != ESP_OK) {
+            return json_err(req, "500 Internal Server Error", "Не вдалося зберегти район");
+        }
+        if (!region[0] && !group[0]) {
+            return json_ok(req);
+        }
+    }
+    if (region[0]) {   // розташування або "off" — вимкнути синхронізацію
+        if (schedule_set_region(region) != ESP_OK) {
+            return json_err(req, "400 Bad Request", "Невідоме розташування");
+        }
+        if (!group[0]) {
+            return json_ok(req);
+        }
+    }
     if (!schedule_group_valid(group)) {
-        return json_err(req, "400 Bad Request", "Невідома черга");
+        return json_err(req, "400 Bad Request", "Невідома черга (або синхронізацію вимкнено)");
     }
     if (schedule_set_group(group) != ESP_OK) {
         return json_err(req, "500 Internal Server Error", "Не вдалося зберегти чергу");
@@ -975,7 +1118,7 @@ esp_err_t web_server_start()
     config.max_open_sockets = cfg::kHttpMaxSockets;
     config.lru_purge_enable = true;
     config.stack_size = cfg::kHttpStack;
-    config.max_uri_handlers = 32;
+    config.max_uri_handlers = 36;
     config.uri_match_fn = httpd_uri_match_wildcard;
 
     esp_err_t err = httpd_start(&s_server, &config);
@@ -1005,6 +1148,10 @@ esp_err_t web_server_start()
         {"/api/ping", HTTP_GET, h_ping_get},
         {"/api/ping", HTTP_POST, h_ping_post},
         {"/api/ping/test", HTTP_POST, h_ping_test},
+        {"/api/ota", HTTP_GET, h_ota_get},
+        {"/api/ota/upload", HTTP_POST, h_ota_upload},
+        {"/api/ota/cancel", HTTP_POST, h_ota_cancel},
+        {"/api/ota/now", HTTP_POST, h_ota_now},
         {"/api/tgpin", HTTP_GET, h_pin_get},
         {"/api/tgpin", HTTP_POST, h_pin_post},
         {"/api/tgpin/reset", HTTP_POST, h_pin_reset},

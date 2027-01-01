@@ -20,9 +20,14 @@ static constexpr const char *kKeyPinHash = "pin_hash";
 static constexpr const char *kKeyPinSalt = "pin_salt";
 static constexpr const char *kKeyOutCnt = "outage_cnt";
 static constexpr const char *kKeyOffTs = "off_ts";
+static constexpr const char *kKeyOnTs = "on_ts";
+static constexpr const char *kKeyUnsent = "unsent";
+static constexpr const char *kKeyLog = "power_log";
+static constexpr const char *kKeyAlive = "alive_ts";
 static constexpr const char *kKeyOutFlag = "outage_flag";
 static constexpr const char *kKeyLastOut = "last_out_s";
 static constexpr const char *kKeySchedGrp = "sched_grp";
+static constexpr const char *kKeySchedReg = "sched_reg";
 static constexpr const char *kKeySchedData = "sched_data";
 static constexpr const char *kKeySchedDaily = "sched_daily";
 static constexpr const char *kKeyWifiSsid = "wifi_ssid";
@@ -31,6 +36,10 @@ static constexpr const char *kKeyApPass = "ap_pass";
 static constexpr const char *kKeyDst = "dst";
 static constexpr const char *kKeyNtpOk = "ntp_ok";
 static constexpr const char *kKeySchedOk = "sched_ok";
+static constexpr const char *kKeyEmerg = "emerg";
+static constexpr const char *kKeyEmergPost = "emerg_post";
+static constexpr const char *kKeySchedDist = "sched_dist";
+static constexpr const char *kKeyPause = "pause_until";
 static constexpr const char *kKeyPingUrl = "ping_url";
 static constexpr const char *kKeyPingKey = "ping_key";
 static constexpr const char *kKeyPingInt = "ping_int";
@@ -140,6 +149,7 @@ esp_err_t storage_load_stats(OutageStats *out)
     }
     nvs_get_u32(s.h(), kKeyOutCnt, &out->outage_cnt);
     nvs_get_i64(s.h(), kKeyOffTs, &out->off_ts);
+    nvs_get_i64(s.h(), kKeyOnTs, &out->on_ts);
     nvs_get_u8(s.h(), kKeyOutFlag, &out->outage_flag);
     nvs_get_u32(s.h(), kKeyLastOut, &out->last_out_s);
     return ESP_OK;
@@ -156,6 +166,9 @@ esp_err_t storage_save_stats(const OutageStats &in)
         err = nvs_set_i64(s.h(), kKeyOffTs, in.off_ts);
     }
     if (err == ESP_OK) {
+        err = nvs_set_i64(s.h(), kKeyOnTs, in.on_ts);
+    }
+    if (err == ESP_OK) {
         err = nvs_set_u8(s.h(), kKeyOutFlag, in.outage_flag);
     }
     if (err == ESP_OK) {
@@ -169,6 +182,69 @@ esp_err_t storage_save_stats(const OutageStats &in)
     }
     return err;
 }
+
+size_t storage_load_unsent(OutageRec out[kUnsentMax])
+{
+    NvsSession s(NVS_READONLY);
+    size_t len = kUnsentMax * sizeof(OutageRec);
+    if (s.err() != ESP_OK || nvs_get_blob(s.h(), kKeyUnsent, out, &len) != ESP_OK) {
+        return 0;
+    }
+    return len / sizeof(OutageRec);
+}
+
+esp_err_t storage_save_unsent(const OutageRec *in, size_t n)
+{
+    NvsSession s(NVS_READWRITE);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    esp_err_t err = n ? nvs_set_blob(s.h(), kKeyUnsent, in, n * sizeof(OutageRec)) : nvs_erase_key(s.h(), kKeyUnsent);
+    if (err == ESP_OK) {
+        err = nvs_commit(s.h());
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Не вдалося зберегти список відключень: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
+size_t storage_load_log(uint32_t *out, size_t max)
+{
+    NvsSession s(NVS_READONLY);
+    size_t len = max * sizeof(uint32_t);
+    if (s.err() != ESP_OK) {
+        return 0;
+    }
+    const esp_err_t err = nvs_get_blob(s.h(), kKeyLog, out, &len);
+    if (err != ESP_OK) {
+        if (err != ESP_ERR_NVS_NOT_FOUND) {
+            ESP_LOGE(TAG, "Не вдалося прочитати журнал: %s", esp_err_to_name(err));
+        }
+        return 0;
+    }
+    return len / sizeof(uint32_t);
+}
+
+esp_err_t storage_save_log(const uint32_t *in, size_t n)
+{
+    NvsSession s(NVS_READWRITE);
+    esp_err_t err = s.err();
+    if (err == ESP_OK) {
+        err = nvs_set_blob(s.h(), kKeyLog, in, n * sizeof(uint32_t));
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(s.h());
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Не вдалося зберегти журнал: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
+esp_err_t storage_load_alive(int64_t *ts) { return storage_get_i64(kKeyAlive, ts); }
+
+esp_err_t storage_save_alive(int64_t ts) { return storage_set_i64(kKeyAlive, ts); }
 
 static esp_err_t load_hash(const char *kh, const char *ks, uint8_t hash[kPwHashLen], uint8_t salt[kPwSaltLen])
 {
@@ -260,6 +336,31 @@ esp_err_t storage_clear_password()
     nvs_erase_key(s.h(), kKeyPwHash);
     nvs_erase_key(s.h(), kKeyPwSalt);
     return nvs_commit(s.h());
+}
+
+esp_err_t storage_load_sched_region(char *buf, size_t size)
+{
+    buf[0] = '\0';
+    NvsSession s(NVS_READONLY);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    size_t len = size;
+    esp_err_t err = nvs_get_str(s.h(), kKeySchedReg, buf, &len);
+    if (err != ESP_OK) {
+        buf[0] = '\0';
+    }
+    return err;
+}
+
+esp_err_t storage_save_sched_region(const char *region)
+{
+    NvsSession s(NVS_READWRITE);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    esp_err_t err = nvs_set_str(s.h(), kKeySchedReg, region);
+    return err == ESP_OK ? nvs_commit(s.h()) : err;
 }
 
 esp_err_t storage_load_sched_group(char *buf, size_t size)
@@ -441,6 +542,156 @@ esp_err_t storage_save_sched_ok(int64_t ts)
         return s.err();
     }
     esp_err_t err = nvs_set_i64(s.h(), kKeySchedOk, ts);
+    return err == ESP_OK ? nvs_commit(s.h()) : err;
+}
+
+esp_err_t storage_load_pause(int64_t *until)
+{
+    *until = 0;
+    NvsSession s(NVS_READONLY);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    return nvs_get_i64(s.h(), kKeyPause, until);
+}
+
+esp_err_t storage_save_pause(int64_t until)
+{
+    NvsSession s(NVS_READWRITE);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    esp_err_t err = nvs_set_i64(s.h(), kKeyPause, until);
+    return err == ESP_OK ? nvs_commit(s.h()) : err;
+}
+
+// Загальні значення (модуль оновлення прошивки)
+esp_err_t storage_get_i64(const char *key, int64_t *v)
+{
+    *v = 0;
+    NvsSession s(NVS_READONLY);
+    return s.err() != ESP_OK ? s.err() : nvs_get_i64(s.h(), key, v);
+}
+
+esp_err_t storage_set_i64(const char *key, int64_t v)
+{
+    NvsSession s(NVS_READWRITE);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    esp_err_t err = nvs_set_i64(s.h(), key, v);
+    return err == ESP_OK ? nvs_commit(s.h()) : err;
+}
+
+esp_err_t storage_get_str(const char *key, char *buf, size_t size)
+{
+    buf[0] = '\0';
+    NvsSession s(NVS_READONLY);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    size_t len = size;
+    esp_err_t err = nvs_get_str(s.h(), key, buf, &len);
+    if (err != ESP_OK) {
+        buf[0] = '\0';
+    }
+    return err;
+}
+
+esp_err_t storage_set_str(const char *key, const char *v)
+{
+    NvsSession s(NVS_READWRITE);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    esp_err_t err = nvs_set_str(s.h(), key, v);
+    return err == ESP_OK ? nvs_commit(s.h()) : err;
+}
+
+esp_err_t storage_erase(const char *key)
+{
+    NvsSession s(NVS_READWRITE);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    nvs_erase_key(s.h(), key);
+    return nvs_commit(s.h());
+}
+
+esp_err_t storage_clear_settings()
+{
+    static const char *const kKeys[] = {
+        kKeyToken, kKeyChat, kKeyGroup, kKeyPwHash, kKeyPwSalt, kKeyPinHash, kKeyPinSalt,
+        kKeyWifiSsid, kKeyWifiPass, kKeyApPass, kKeyPingUrl, kKeyPingKey, kKeyPingInt,
+        kKeySchedReg, kKeySchedGrp, kKeySchedDist, kKeySchedData, kKeySchedDaily, kKeySchedOk,
+        kKeyEmerg, kKeyEmergPost, kKeyPause, "sched_remind", "ota_sched", "ota_pause"};
+    NvsSession s(NVS_READWRITE);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    for (const char *k : kKeys) {
+        nvs_erase_key(s.h(), k);
+    }
+    return nvs_commit(s.h());
+}
+
+esp_err_t storage_load_emerg(uint8_t *flags)
+{
+    *flags = 0;
+    NvsSession s(NVS_READONLY);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    return nvs_get_u8(s.h(), kKeyEmerg, flags);
+}
+
+esp_err_t storage_save_emerg(uint8_t flags)
+{
+    NvsSession s(NVS_READWRITE);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    esp_err_t err = nvs_set_u8(s.h(), kKeyEmerg, flags);
+    return err == ESP_OK ? nvs_commit(s.h()) : err;
+}
+
+esp_err_t storage_load_emerg_post(uint32_t *id)
+{
+    *id = 0;
+    NvsSession s(NVS_READONLY);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    return nvs_get_u32(s.h(), kKeyEmergPost, id);
+}
+
+esp_err_t storage_save_emerg_post(uint32_t id)
+{
+    NvsSession s(NVS_READWRITE);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    esp_err_t err = nvs_set_u32(s.h(), kKeyEmergPost, id);
+    return err == ESP_OK ? nvs_commit(s.h()) : err;
+}
+
+esp_err_t storage_load_sched_district(uint8_t *n)
+{
+    *n = 0;
+    NvsSession s(NVS_READONLY);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    return nvs_get_u8(s.h(), kKeySchedDist, n);
+}
+
+esp_err_t storage_save_sched_district(uint8_t n)
+{
+    NvsSession s(NVS_READWRITE);
+    if (s.err() != ESP_OK) {
+        return s.err();
+    }
+    esp_err_t err = nvs_set_u8(s.h(), kKeySchedDist, n);
     return err == ESP_OK ? nvs_commit(s.h()) : err;
 }
 

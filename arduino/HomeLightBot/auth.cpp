@@ -1,5 +1,6 @@
 #include "auth.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -35,6 +36,7 @@ static int s_fails = 0;
 static int64_t s_lock_until_us = 0;
 static Session s_sessions[cfg::kMaxSessions];
 static bool s_has_pin = false;
+static std::atomic<uint32_t> s_pin_gen{1};
 static uint8_t s_pin_hash[kPwHashLen];
 static uint8_t s_pin_salt[kPwSaltLen];
 static int s_pin_fails = 0;
@@ -262,6 +264,7 @@ void auth_reset()
     memset(s_pin_salt, 0, sizeof(s_pin_salt));
     s_pin_fails = 0;
     s_pin_lock_until_us = 0;
+    s_pin_gen++;
 }
 
 esp_err_t auth_clear_password()
@@ -298,6 +301,8 @@ bool auth_has_pin()
     return s_has_pin;
 }
 
+uint32_t auth_pin_gen() { return s_pin_gen; }
+
 esp_err_t auth_set_pin(const char *pin)
 {
     if (!auth_pin_valid_format(pin)) {
@@ -319,6 +324,7 @@ esp_err_t auth_set_pin(const char *pin)
     s_has_pin = true;
     s_pin_fails = 0;
     s_pin_lock_until_us = 0;
+    s_pin_gen++;
     ESP_LOGI(TAG, "PIN-код команд Telegram збережено");
     return ESP_OK;
 }
@@ -332,6 +338,7 @@ esp_err_t auth_clear_pin()
     memset(s_pin_salt, 0, sizeof(s_pin_salt));
     s_pin_fails = 0;
     s_pin_lock_until_us = 0;
+    s_pin_gen++;
     ESP_LOGW(TAG, "PIN-код команд Telegram скинуто");
     return err;
 }
@@ -349,8 +356,11 @@ bool auth_pin_locked(uint32_t *lock_left_s)
     return true;
 }
 
-AuthResult auth_check_pin(const char *pin, int *left_tries, uint32_t *lock_left_s)
+AuthResult auth_check_pin(const char *pin, int *left_tries, uint32_t *lock_left_s, bool *just_locked)
 {
+    if (just_locked) {
+        *just_locked = false;
+    }
     if (auth_pin_locked(lock_left_s)) {
         return AuthResult::Locked;
     }
@@ -375,6 +385,9 @@ AuthResult auth_check_pin(const char *pin, int *left_tries, uint32_t *lock_left_
                  (unsigned)(cfg::kTgPinLockSec / 60));
         if (lock_left_s) {
             *lock_left_s = cfg::kTgPinLockSec;
+        }
+        if (just_locked) {
+            *just_locked = true;
         }
         return AuthResult::Locked;
     }
