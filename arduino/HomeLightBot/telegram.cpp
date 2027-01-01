@@ -1017,7 +1017,7 @@ static void append_state_hint(const PowerState &st)
     append_hint(st.power_on, off > 0 ? off : time_resolve(st.boot_ts, st.boot_mono_us));
 }
 
-// «🕐 Час відключення: 13:30 (5 год 3 хв)», «🕐 Час увімкнення: 22:02 (40 хв тому)»
+// «🕐 Час вимкнення: 13:30 (5 год 3 хв)», «🕐 Час увімкнення: 22:02 (40 хв тому)»
 static void append_since(const PowerState &st)
 {
     const int64_t off = time_resolve(st.stats.off_ts, st.off_mono_us);
@@ -1026,19 +1026,19 @@ static void append_since(const PowerState &st)
     power_fmt_state_duration(st, d, sizeof(d));
     clock_text(st.power_on ? time_resolve(st.since_ts, st.since_mono_us) : off, at, sizeof(at));
     const int64_t age = power_state_age_s(st);
-    append(s_msg, sizeof(s_msg), "\n🕐 Час %s: %s (%s%s)", st.power_on ? "увімкнення" : "відключення",
+    append(s_msg, sizeof(s_msg), "\n🕐 Час %s: %s (%s%s)", st.power_on ? "увімкнення" : "вимкнення",
            at[0] ? at : "невідомо", at[0] && age >= 0 && age < 60 ? "щойно" : d,
            st.power_on && age >= 60 ? " тому" : "");
 }
 
-// «🔴 Світло відсутнє», ⏳ (якщо hint), «🕐 Час відключення: 13:30 (5 год 3 хв)»
+// «🔴 Світло відсутнє», «🕐 Час вимкнення: 13:30 (5 год 3 хв)», ⏳ (якщо hint)
 static void append_state(const PowerState &st, bool hint)
 {
     append(s_msg, sizeof(s_msg), "%s <b>%s</b>", st.power_on ? "🟢" : "🔴", st.power_on ? kLightOn : kLightOff);
+    append_since(st);
     if (hint) {
         append_state_hint(st);
     }
-    append_since(st);
 }
 
 static void build_question_reply()
