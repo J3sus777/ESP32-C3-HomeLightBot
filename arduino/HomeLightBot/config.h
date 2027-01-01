@@ -7,7 +7,7 @@
 #include "driver/gpio.h"
 
 // Версія — макросом, щоб вбудувати її в мітку прошивки для оновлення через веб-інтерфейс
-#define HLB_FW_VERSION "2.1.0"
+#define HLB_FW_VERSION "2.1.1"
 
 namespace cfg {
 
