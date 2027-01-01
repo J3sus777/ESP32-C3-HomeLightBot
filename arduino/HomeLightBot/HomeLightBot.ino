@@ -1,5 +1,5 @@
 /*
- * HomeLightBot v2.1.0 (Arduino) — прошивка для ESP32-C3 SuperMini, версія для Arduino IDE
+ * HomeLightBot v2.1.1 (Arduino) — прошивка для ESP32-C3 SuperMini, версія для Arduino IDE
  *
  * Стежить за електромережею, сповіщає в Telegram, знає графік відключень ДТЕК.
  *
